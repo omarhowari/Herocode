@@ -2340,34 +2340,42 @@ button:disabled {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  opacity: 0.5;
+  transition: background 0.12s, color 0.12s, border-color 0.12s, opacity 0.12s, box-shadow 0.2s;
 }
 .upd-btn:hover {
+  opacity: 1;
   color: var(--text);
   border-color: var(--border-strong);
 }
 .upd-btn.has {
-  color: #06231f;
+  opacity: 1;
+  color: var(--accent-text);
   background: var(--accent);
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  font-weight: 700;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 26%, transparent), 0 0 16px color-mix(in srgb, var(--accent) 45%, transparent);
   animation: upd-glow 1.8s ease-in-out infinite;
 }
 .upd-btn.has:hover {
-  color: #06231f;
-  filter: brightness(1.06);
+  color: var(--accent-text);
+  filter: brightness(1.08);
 }
 .upd-btn.busy {
   cursor: default;
-  opacity: 0.9;
+  opacity: 1;
+  color: var(--accent-text);
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 @keyframes upd-glow {
   0%,
   100% {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent), 0 0 10px color-mix(in srgb, var(--accent) 30%, transparent);
   }
   50% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 26%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 32%, transparent), 0 0 20px color-mix(in srgb, var(--accent) 55%, transparent);
   }
 }
 .upd-spin {
