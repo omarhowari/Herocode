@@ -25,6 +25,11 @@
     updateBusy: false,
     updateProgress: null,
     updatePctShown: null,
+    auth: null,
+    user: null,
+    authUsers: null,
+    authUsersLoading: false,
+    authUsersError: '',
     voice: { rec: null, stream: null, chunks: [], startedAt: 0, timer: 0, busy: false, mime: 'audio/webm', cancel: false },
   };
 
@@ -554,6 +559,19 @@
     }
     els.toggleAutoEdits.checked = Boolean(state.settings.autoApproveEdits);
     if (els.toggleAutoModel) els.toggleAutoModel.checked = autoOn;
+    if (els.btnAccount) {
+      const u = state.user;
+      if (!u) {
+        els.btnAccount.hidden = true;
+        els.btnAccount.innerHTML = '';
+      } else {
+        els.btnAccount.hidden = false;
+        els.btnAccount.innerHTML = `<span class="acct-av">${escapeHtml(userInitials(u))}</span>
+          <span class="acct-name">${escapeHtml(u.name || u.email)}</span>
+          ${u.role === 'admin' ? '<span class="badge admin">أدمن</span>' : ''}`;
+        els.btnAccount.title = `${u.email}${u.role === 'admin' ? ' · حساب الأدمن' : ''}`;
+      }
+    }
     if (els.btnTier) {
       const tier = TIERS.includes(state.settings.routeTier) ? state.settings.routeTier : 'auto';
       els.btnTier.innerHTML = `<span class="tier-dot t-${tier}"></span><span>المستوى: ${TIER_LABELS[tier]}</span>`;
@@ -1551,8 +1569,104 @@
     if (state.modal === 'models') root.innerHTML = modelsModalHtml();
     else if (state.modal === 'settings') root.innerHTML = settingsModalHtml();
     else if (state.modal === 'update') root.innerHTML = updateModalHtml();
+    else if (state.modal === 'account') root.innerHTML = accountModalHtml();
     bindModalEvents();
     if (state.modal === 'models') renderModelsList();
+  }
+
+  function userInitials(u) {
+    const src = String((u && (u.name || u.email)) || '؟').trim();
+    const parts = src.replace(/@.*/, '').split(/[\s._-]+/).filter(Boolean);
+    const letters = (parts.length > 1 ? parts[0][0] + parts[1][0] : src.slice(0, 2)).toUpperCase();
+    return letters || '؟';
+  }
+
+  function accountModalHtml() {
+    const u = state.user || {};
+    const isAdmin = u.role === 'admin';
+    let usersHtml = '';
+    if (isAdmin) {
+      if (state.authUsersLoading) usersHtml = '<div class="models-empty">جارٍ تحميل المستخدمين…</div>';
+      else if (state.authUsersError) usersHtml = `<div class="auth-users-err">${escapeHtml(state.authUsersError)}</div>`;
+      else if (Array.isArray(state.authUsers)) {
+        if (!state.authUsers.length) usersHtml = '<div class="models-empty">لا يوجد مستخدمون مسجّلون بعد</div>';
+        else
+          usersHtml = `<div class="users-list">${state.authUsers
+            .map(
+              (x) => `<div class="user-row">
+                <span class="acct-av">${escapeHtml(userInitials(x))}</span>
+                <div class="user-info">
+                  <div class="user-name">${escapeHtml(x.name || '—')}${String(x.email || '').toLowerCase() === String(state.auth && state.auth.adminEmail || '').toLowerCase() ? ' <span class="badge admin">أدمن</span>' : ''}</div>
+                  <div class="user-email ltr">${escapeHtml(x.email || '')}</div>
+                  <div class="user-meta">آخر دخول: ${escapeHtml(x.lastLogin || '—')}${x.version ? ` · v${escapeHtml(x.version)}` : ''}${x.logins ? ` · ${Number(x.logins) || 0} تسجيل` : ''}</div>
+                </div>
+              </div>`
+            )
+            .join('')}</div>`;
+      } else usersHtml = '<div class="models-empty">جارٍ جلب المستخدمين…</div>';
+    }
+    return `<div class="modal-overlay" data-overlay>
+      <div class="modal acct-modal">
+        <div class="modal-head">
+          <h2>الحساب</h2>
+          ${isAdmin ? '<span class="badge admin">أدمن</span>' : ''}
+          <div class="spacer"></div>
+          <button class="modal-close" type="button" data-close title="إغلاق">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="acct-head">
+            <span class="acct-av big">${escapeHtml(userInitials(u))}</span>
+            <div>
+              <div class="acct-name-big">${escapeHtml(u.name || 'مستخدم')}</div>
+              <div class="acct-email ltr">${escapeHtml(u.email || '')}</div>
+              ${isAdmin ? '<div class="acct-role">هذا هو حساب الأدمن — تصلك إشعارات المستخدمين الجدد</div>' : ''}
+            </div>
+          </div>
+          ${
+            isAdmin
+              ? `<div class="set-section">
+            <h3>مستخدمو التطبيق</h3>
+            <div class="users-bar">
+              <span class="sr-tag">${Array.isArray(state.authUsers) ? `${state.authUsers.length} مستخدم مسجّل` : 'قائمة المسجّلين في Hero Code'}</span>
+              <button class="btn-mini" type="button" data-refresh-users>${state.authUsersLoading ? '…' : 'تحديث'}</button>
+            </div>
+            ${usersHtml}
+          </div>`
+              : ''
+          }
+          <div class="set-section">
+            <h3>الجلسة</h3>
+            <div class="set-row plain">
+              <span class="sr-name">تسجيل الخروج</span>
+              <span class="sr-tag">سيُطلب تسجيل الدخول بحساب Google مجدداً عند فتح التطبيق.</span>
+              <button class="btn-mini danger" type="button" data-logout>تسجيل الخروج</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function openAccountModal() {
+    if (!state.user) return;
+    state.modal = 'account';
+    renderModal();
+    if (state.user.role === 'admin') loadAdminUsers();
+  }
+
+  async function loadAdminUsers() {
+    state.authUsersLoading = true;
+    state.authUsersError = '';
+    if (state.modal === 'account') renderModal();
+    try {
+      const res = await api.authUsers();
+      state.authUsers = (res && Array.isArray(res.users) && res.users) || [];
+    } catch (err) {
+      state.authUsersError = cleanErr(err);
+    } finally {
+      state.authUsersLoading = false;
+      if (state.modal === 'account') renderModal();
+    }
   }
 
   function modelsModalHtml() {
@@ -2121,6 +2235,23 @@
       });
     });
     root.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', closeModal));
+    if (state.modal === 'account') {
+      const ref = root.querySelector('[data-refresh-users]');
+      if (ref) ref.addEventListener('click', loadAdminUsers);
+      const out = root.querySelector('[data-logout]');
+      if (out) {
+        out.addEventListener('click', async () => {
+          if (out.disabled) return;
+          out.disabled = true;
+          try {
+            await api.authLogout();
+          } catch {
+            /* ignore */
+          }
+          location.reload();
+        });
+      }
+    }
     if (state.modal === 'update') {
       const inst = root.querySelector('[data-install-update]');
       if (inst) inst.addEventListener('click', installUpdateFlow);
@@ -2381,6 +2512,7 @@
     els.btnModelPicker.addEventListener('click', openModelsModal);
     els.btnComposerModel.addEventListener('click', openModelsModal);
     els.btnSettings.addEventListener('click', () => openSettingsModal());
+    if (els.btnAccount) els.btnAccount.addEventListener('click', openAccountModal);
     els.btnRefresh.addEventListener('click', refreshCatalogManual);
     els.toggleAutoEdits.addEventListener('change', async () => {
       state.settings = await api.setSettings({ autoApproveEdits: els.toggleAutoEdits.checked });
@@ -2678,7 +2810,60 @@
 
   /* ================================ الإقلاع ================================ */
 
+  let authGateBound = false;
+
+  function showAuthGate() {
+    const gate = $('#auth-gate');
+    if (gate) gate.hidden = false;
+  }
+
+  function hideAuthGate() {
+    const gate = $('#auth-gate');
+    if (gate) gate.hidden = true;
+  }
+
+  function bindAuthGate() {
+    if (authGateBound) return;
+    authGateBound = true;
+    const btn = $('#btn-google-login');
+    const txt = $('#btn-google-login-text');
+    const errBox = $('#auth-error');
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.classList.add('busy');
+      if (errBox) errBox.hidden = true;
+      if (txt) txt.textContent = 'جارٍ فتح نافذة Google…';
+      try {
+        const st = await api.authLogin();
+        if (!st || !st.session) throw new Error('لم يكتمل تسجيل الدخول — حاول مرة أخرى');
+        state.auth = st;
+        state.user = st.session;
+        await init();
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = cleanErr(err);
+          errBox.hidden = false;
+        }
+      } finally {
+        btn.disabled = false;
+        btn.classList.remove('busy');
+        if (txt) txt.textContent = 'تسجيل الدخول باستخدام Google';
+      }
+    });
+  }
+
   async function init() {
+    bindAuthGate();
+    const authState = await api.authState().catch(() => null);
+    state.auth = authState || { configured: false, enforced: false, session: null };
+    state.user = state.auth.session || null;
+    if (state.auth.enforced && !state.user) {
+      showAuthGate();
+      return;
+    }
+    hideAuthGate();
     els.btnNewSession = $('#btn-new-session');
     els.workspaceCard = $('#workspace-card');
     els.sessionsList = $('#sessions-list');
@@ -2691,6 +2876,7 @@
     els.toggleAutoModel = $('#toggle-auto-model');
     els.btnRefresh = $('#btn-refresh');
     els.btnUpdate = $('#btn-update');
+    els.btnAccount = $('#btn-account');
     els.chat = $('#chat');
     els.chatInner = $('#chat-inner');
     els.input = $('#input');

@@ -12,6 +12,7 @@ const { readAttachments } = require('./lib/attach');
 const { checkForUpdate, installUpdate } = require('./lib/updater');
 const { createRemote } = require('./lib/remote');
 const memory = require('./lib/memory');
+const auth = require('./lib/auth');
 
 const APP_VERSION = (() => {
   try {
@@ -21,6 +22,7 @@ const APP_VERSION = (() => {
   }
 })();
 const UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
+auth.setVersion(APP_VERSION);
 
 // مجلد بيانات مستقل لتفادي التعارض مع أي نسخة أخرى
 app.setPath('userData', process.env.HERO_USERDATA || path.join(app.getPath('appData'), 'HeroCode'));
@@ -190,8 +192,12 @@ ipcMain.handle('app:info', () => ({
   dataDir: store.dataDir(),
 }));
 
-ipcMain.handle('update:check', async () => {
-  try {
+ipcMain.handle('auth:state', () => auth.getState());
+ipcMain.handle('auth:login', () => auth.login());
+ipcMain.handle('auth:logout', () => auth.logout());
+ipcMain.handle('auth:users', () => auth.listUsers());
+
+ipcMain.handle('update:check', async () => {  try {
     return await runUpdateCheck();
   } catch (err) {
     return { configured: false, available: false, error: String((err && err.message) || err) };
@@ -400,6 +406,9 @@ async function runChat(payload, sender) {
   const { sessionId, history, modelKey, workspace } = payload || {};
   if (!sessionId || !Array.isArray(history)) throw new Error('طلب غير صالح');
   if (activeRuns.has(sessionId)) throw new Error('هناك طلب قيد التنفيذ بالفعل في هذه الجلسة');
+  if (auth.isConfigured() && !(auth.getState().session)) {
+    throw new Error('يجب تسجيل الدخول بحساب Google أولاً للمتابعة');
+  }
 
   const settings = store.getSettings();
   try {
