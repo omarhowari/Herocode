@@ -358,13 +358,13 @@
       </div>
       ${
         state.needsSetup
-          ? '<div class="hint-box">لم يُنشأ حساب بعد. افتح Hero Code على الكمبيوتر ← الإعدادات ← <b>الهاتف (التحكم عن بُعد)</b> ← أنشئ اسم مستخدم وكلمة مرور، ثم سجّل الدخول هنا.</div>'
+          ? '<div class="hint-box">لم يُنشأ حساب بعد. افتح Hero Code على الكمبيوتر ← الإعدادات ← <b>الهاتف (التحكم عن بُعد)</b> ← اربط الهاتف ببريدك وكلمة مرور، ثم سجّل الدخول هنا بنفس البريد الإلكتروني.</div>'
           : ''
       }
       ${state.loginError ? `<div class="err-box">${escapeHtml(state.loginError)}</div>` : ''}
       <div>
-        <label for="lg-user">اسم المستخدم</label>
-        <input id="lg-user" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="اسم المستخدم" value="${escapeHtml(state.username)}" />
+        <label for="lg-user">البريد الإلكتروني</label>
+        <input id="lg-user" type="text" inputmode="email" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="نفس بريد الكمبيوتر" value="${escapeHtml(state.username)}" />
       </div>
       <div>
         <label for="lg-pass">كلمة المرور</label>
@@ -380,7 +380,7 @@
       const u = user.value.trim();
       const p = pass.value;
       if (!u || !p) {
-        state.loginError = 'أدخل اسم المستخدم وكلمة المرور';
+        state.loginError = 'أدخل البريد الإلكتروني وكلمة المرور';
         renderLogin();
         return;
       }
@@ -389,9 +389,9 @@
       try {
         const r = await api('/api/login', { method: 'POST', body: { username: u, password: p } });
         state.token = r.token;
-        state.username = r.username;
+        state.username = r.displayName || r.username;
         localStorage.setItem(TOKEN_KEY, r.token);
-        localStorage.setItem(USER_KEY, r.username);
+        localStorage.setItem(USER_KEY, state.username);
         state.loginError = '';
         await goList(false);
       } catch (err) {

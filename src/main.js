@@ -564,7 +564,9 @@ ipcMain.handle('remote:status', () => (remote ? remote.status() : { configured: 
 
 ipcMain.handle('remote:setup', (_e, payload) => {
   if (!remote) throw new Error('خادم الهاتف غير جاهز');
-  return remote.setupAccount(payload && payload.username, payload && payload.password);
+  const session = auth.getState().session;
+  const email = (session && session.email) || (payload && payload.email) || '';
+  return remote.setupAccount(payload && payload.username, payload && payload.password, email);
 });
 
 ipcMain.handle('remote:logoutAll', () => (remote ? remote.logoutAll() : null));
@@ -615,6 +617,14 @@ if (!gotLock) {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sessions:refresh');
         } catch {
           /* النافذة أُغلقت */
+        }
+      },
+      getEmail: () => {
+        try {
+          const st = auth.getState();
+          return (st.session && st.session.email) || '';
+        } catch {
+          return '';
         }
       },
     });

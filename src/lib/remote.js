@@ -12,6 +12,12 @@ const MAX_BODY = 1024 * 1024;
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MOBILE_DIR = path.join(__dirname, '..', 'mobile');
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizeEmail(email) {
+  const e = String(email || '').trim().toLowerCase();
+  return EMAIL_RE.test(e) && e.length <= 254 ? e : '';
+}
 
 function sha256(s) {
   return crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -78,7 +84,7 @@ function newLive() {
   };
 }
 
-function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning, onSessionsChange, getCatalog }) {
+function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning, onSessionsChange, getCatalog, getEmail, port = PORT }) {
   const notifySessions = () => {
     try {
       if (typeof onSessionsChange === "function") onSessionsChange();
@@ -112,16 +118,21 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     fs.writeFileSync(accountFile, JSON.stringify(acc, null, 2), { encoding: 'utf8', mode: 0o600 });
   }
 
-  function setupAccount(username, password) {
-    const u = String(username || '').trim();
+  function setupAccount(username, password, email) {
+    const prev = readAccount();
+    const linkEmail = normalizeEmail(email) || normalizeEmail(username) || (prev && prev.email) || '';
+    const rawUser = String(username || '').trim();
+    const u = rawUser || linkEmail;
     const p = String(password || '');
-    if (u.length < 2 || u.length > 32) throw new Error('اسم المستخدم يجب أن يكون بين حرفين و32 حرفاً');
+    if (!u) throw new Error('البريد الإلكتروني مطلوب لربط حساب الهاتف');
+    if (u.length < 2 || u.length > 254) throw new Error('اسم المستخدم أو البريد الإلكتروني غير صالح');
+    if (u.includes('@') && !EMAIL_RE.test(u)) throw new Error('صيغة البريد الإلكتروني غير صحيحة');
     if (p.length < 6) throw new Error('كلمة المرور يجب أن تكون 6 أحرف على الأقل');
     if (p.length > 128) throw new Error('كلمة المرور طويلة جداً');
-    const prev = readAccount();
     const salt = crypto.randomBytes(16).toString('hex');
     writeAccount({
       username: u,
+      email: linkEmail,
       salt,
       hash: scryptHash(p, salt),
       createdAt: prev ? prev.createdAt : Date.now(),
@@ -132,6 +143,15 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     failLock.until = 0;
     if (!tunnel.proc) startTunnel();
     return status();
+  }
+
+  function linkEmailAddress(email) {
+    const linkEmail = normalizeEmail(email);
+    if (!linkEmail) return;
+    const acc = readAccount();
+    if (!acc || acc.email === linkEmail) return;
+    acc.email = linkEmail;
+    writeAccount(acc);
   }
 
   function logoutAll() {
@@ -147,7 +167,8 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     if (!acc) return { error: 'لم يُنشأ حساب بعد على الكمبيوتر — أنشئه من Hero Code ← الإعدادات ← الهاتف', code: 400 };
     const now = Date.now();
     if (failLock.until > now) return { error: 'محاولات كثيرة غير صحيحة — حاول بعد 5 دقائق', code: 429 };
-    const okUser = String(username || '').trim().toLowerCase() === acc.username.toLowerCase();
+    const ident = String(username || '').trim().toLowerCase();
+    const okUser = ident === acc.username.toLowerCase() || Boolean(acc.email && ident === String(acc.email).toLowerCase());
     const okPass = safeEqualHex(scryptHash(String(password || ''), acc.salt), acc.hash);
     if (!okUser || !okPass) {
       failLock.count++;
@@ -155,7 +176,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         failLock.until = now + 5 * 60 * 1000;
         failLock.count = 0;
       }
-      return { error: 'اسم المستخدم أو كلمة المرور غير صحيحة', code: 401 };
+      return { error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة', code: 401 };
     }
     failLock.count = 0;
     const token = crypto.randomBytes(32).toString('hex');
@@ -163,7 +184,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     acc.tokens.push({ hash: sha256(token), createdAt: now, expiresAt: now + TOKEN_TTL_MS });
     if (acc.tokens.length > 20) acc.tokens = acc.tokens.slice(-20);
     writeAccount(acc);
-    return { token, username: acc.username };
+    return { token, username: acc.username, email: acc.email || '', displayName: acc.email || acc.username };
   }
 
   function checkAuth(req) {
@@ -518,9 +539,10 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
 
     if (p === '/api/login' && method === 'POST') {
       const body = await readBody(req);
+      if (typeof getEmail === 'function') linkEmailAddress(getEmail());
       const r = login(body.username, body.password);
       if (r.error) return json(res, r.code || 400, { error: r.error });
-      return json(res, 200, { token: r.token, username: r.username, version });
+      return json(res, 200, { token: r.token, username: r.username, email: r.email, displayName: r.displayName, version });
     }
 
     const acc = checkAuth(req);
@@ -543,7 +565,8 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     if (p === '/api/me' && method === 'GET') {
       const settings = store.getSettings();
       return json(res, 200, {
-        username: acc.username,
+        username: acc.email || acc.username,
+        email: acc.email || '',
         version,
         workspace: settings.workspace ? path.basename(settings.workspace) : '',
         running: [...live.entries()].filter(([, l]) => l.running).map(([id]) => id),
@@ -724,7 +747,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         serverError = String((err && err.message) || err);
         resolve(false);
       });
-      server.listen(PORT, '127.0.0.1', () => {
+      server.listen(port, '127.0.0.1', () => {
         actualPort = server.address().port;
         serverError = '';
         if (readAccount()) startTunnel();
@@ -746,11 +769,19 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
   }
 
   function status() {
+    if (typeof getEmail === 'function') {
+      try {
+        linkEmailAddress(getEmail());
+      } catch {
+        /* تجاهل */
+      }
+    }
     const acc = readAccount();
     const now = Date.now();
     return {
       configured: Boolean(acc),
       username: acc ? acc.username : '',
+      email: acc ? acc.email || '' : '',
       devices: acc ? acc.tokens.filter((t) => t.expiresAt > now).length : 0,
       port: actualPort,
       serverRunning: Boolean(server && server.listening),
