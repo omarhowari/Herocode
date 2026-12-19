@@ -2345,6 +2345,7 @@
     state.remoteTimer = null;
     const root = $('#modal-root');
     if (root) root.innerHTML = '';
+    refreshSessions();
   }
 
   function renderModal() {
@@ -3610,6 +3611,9 @@
     });
 
     api.onChatEvent(onChatEvent);
+    api.onSessionsRefresh(() => {
+      refreshSessions();
+    });
     api.onUpdateEvent((ev) => {
       if (!ev) return;
       if (ev.type === 'available' && ev.update) {

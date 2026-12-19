@@ -34,6 +34,11 @@ contextBridge.exposeInMainWorld('api', {
   remoteSetup: (payload) => ipcRenderer.invoke('remote:setup', payload || {}),
   remoteLogoutAll: () => ipcRenderer.invoke('remote:logoutAll'),
   remoteRestartTunnel: () => ipcRenderer.invoke('remote:restartTunnel'),
+  onSessionsRefresh: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('sessions:refresh', listener);
+    return () => ipcRenderer.removeListener('sessions:refresh', listener);
+  },
   checkUpdate: () => ipcRenderer.invoke('update:check'),
   updateState: () => ipcRenderer.invoke('update:state'),
   installUpdate: () => ipcRenderer.invoke('update:install'),

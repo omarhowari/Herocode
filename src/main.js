@@ -527,6 +527,13 @@ if (!gotLock) {
       stopRun: (sessionId) => stopSession(sessionId),
       resolveApproval: (approvalId, approved) => resolveApprovalById(approvalId, approved),
       isRunning: (sessionId) => activeRuns.has(sessionId),
+      onSessionsChange: () => {
+        try {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sessions:refresh');
+        } catch {
+          /* النافذة أُغلقت */
+        }
+      },
     });
     remote.start().catch(() => {});
     ensureGateway(store.getSettings()).catch(() => {});

@@ -77,7 +77,14 @@ function newLive() {
   };
 }
 
-function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning }) {
+function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning, onSessionsChange }) {
+  const notifySessions = () => {
+    try {
+      if (typeof onSessionsChange === "function") onSessionsChange();
+    } catch {
+      /* تجاهل */
+    }
+  };
   const accountFile = path.join(dataDir, 'remote-account.json');
   const infoFile = path.join(dataDir, 'remote-info.json');
   const failLock = { count: 0, until: 0 };
@@ -469,6 +476,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         store.saveSession(session);
       }
       runDone(sessionId, result);
+      notifySessions();
     } catch (err) {
       const l = live.get(sessionId);
       if (l) {
@@ -547,6 +555,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
       const id = `s-${now.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
       const title = String(body.title || 'جلسة جديدة').slice(0, 60) || 'جلسة جديدة';
       const session = store.saveSession({ id, title, createdAt: now, updatedAt: now, model: null, workspace: store.getSettings().workspace || null, messages: [] });
+      notifySessions();
       return json(res, 200, { session });
     }
 
@@ -570,6 +579,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         }
         live.delete(sid);
         store.deleteSession(sid);
+        notifySessions();
         return json(res, 200, { ok: true });
       }
 
@@ -590,6 +600,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         session.updatedAt = Date.now();
         session.messages.push({ role: 'user', content: text, display: text, files: [] });
         store.saveSession(session);
+        notifySessions();
         live.set(sid, newLive());
         const history = session.messages.slice();
         const modelKey = body.modelKey || session.model || settings.model || null;
