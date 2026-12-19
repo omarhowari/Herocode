@@ -23,6 +23,14 @@ const APP_VERSION = (() => {
 })();
 const UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
 auth.setVersion(APP_VERSION);
+store.setUserResolver(() => {
+  try {
+    const st = auth.getState();
+    return st && st.session ? st.session.email : '';
+  } catch {
+    return '';
+  }
+});
 
 // مجلد بيانات مستقل لتفادي التعارض مع أي نسخة أخرى
 app.setPath('userData', process.env.HERO_USERDATA || path.join(app.getPath('appData'), 'HeroCode'));

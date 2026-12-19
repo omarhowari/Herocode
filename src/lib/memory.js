@@ -297,7 +297,7 @@ function resetStats() {
 
 function sessionsDir() {
   try {
-    return path.join(require('./store').dataDir(), 'sessions');
+    return require('./store').sessionsDir();
   } catch {
     return null;
   }

@@ -1,8 +1,10 @@
 const fs = require('fs');
 const path = require('path');
 const { app } = require('electron');
+const authConfig = require('./auth-config');
 
 let baseDir = null;
+let userResolver = null;
 
 function dataDir() {
   if (!baseDir) {
@@ -18,8 +20,108 @@ function cacheDir() {
   return dir;
 }
 
-function sessionsDir() {
+function setUserResolver(fn) {
+  userResolver = typeof fn === 'function' ? fn : null;
+}
+
+function currentUser() {
+  try {
+    const email = userResolver ? userResolver() : '';
+    return String(email || '').trim().toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function userRoot(email) {
+  const safe = String(email || '').trim().toLowerCase().replace(/[^a-z0-9@._+-]/g, '_');
+  return path.join(dataDir(), 'users', safe || '_');
+}
+
+function userStatePath(email) {
+  return path.join(userRoot(email), 'state.json');
+}
+
+function readUserState(email) {
+  try {
+    const s = JSON.parse(fs.readFileSync(userStatePath(email), 'utf8'));
+    return s && typeof s === 'object' ? s : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeUserState(email, patch) {
+  const next = { ...readUserState(email), ...(patch || {}) };
+  fs.mkdirSync(userRoot(email), { recursive: true });
+  fs.writeFileSync(userStatePath(email), JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+/* نقل جلسات الإصدارات السابقة (قبل تعدد المستخدمين) إلى حساب الأدمن مرة واحدة */
+function migrateLegacyForAdmin(email) {
+  const admin = String(authConfig.adminEmail || '').trim().toLowerCase();
+  if (!email || email !== admin) return;
+  const legacy = path.join(dataDir(), 'sessions');
+  if (!fs.existsSync(legacy)) return;
+  const target = path.join(userRoot(email), 'sessions');
+  try {
+    const files = fs.readdirSync(legacy);
+    if (files.some((f) => f.endsWith('.json'))) {
+      fs.mkdirSync(target, { recursive: true });
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        const src = path.join(legacy, file);
+        const dst = path.join(target, file);
+        if (!fs.existsSync(dst)) {
+          try {
+            fs.renameSync(src, dst);
+          } catch {
+            fs.copyFileSync(src, dst);
+            try {
+              fs.unlinkSync(src);
+            } catch {
+              /* تجاهل */
+            }
+          }
+        }
+      }
+    }
+    if (fs.readdirSync(legacy).length === 0) {
+      try {
+        fs.rmdirSync(legacy);
+      } catch {
+        /* تجاهل */
+      }
+    }
+  } catch {
+    /* تجاهل */
+  }
+  const state = readUserState(email);
+  if (!state.lastSessionId) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dataDir(), 'settings.json'), 'utf8'));
+      const last = raw && raw.lastSessionId;
+      if (last && fs.existsSync(sessionFileIn(path.join(userRoot(email), 'sessions'), last))) {
+        writeUserState(email, { lastSessionId: last });
+      }
+    } catch {
+      /* تجاهل */
+    }
+  }
+}
+
+function legacySessionsDir() {
   const dir = path.join(dataDir(), 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function sessionsDir(email) {
+  const user = String(email != null ? email : currentUser()).trim().toLowerCase();
+  if (!user) return legacySessionsDir();
+  migrateLegacyForAdmin(user);
+  const dir = path.join(userRoot(user), 'sessions');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -50,33 +152,59 @@ function settingsPath() {
 }
 
 function getSettings() {
+  let raw = {};
   try {
-    const raw = JSON.parse(fs.readFileSync(settingsPath(), 'utf8'));
-    return {
-      ...DEFAULT_SETTINGS,
-      ...raw,
-      apiKeys: { ...(raw.apiKeys || {}) },
-      customProviders: Array.isArray(raw.customProviders) ? raw.customProviders : [],
-    };
+    raw = JSON.parse(fs.readFileSync(settingsPath(), 'utf8')) || {};
   } catch {
-    return { ...DEFAULT_SETTINGS, apiKeys: {}, customProviders: [] };
+    raw = {};
   }
+  const merged = {
+    ...DEFAULT_SETTINGS,
+    ...raw,
+    apiKeys: { ...(raw.apiKeys || {}) },
+    customProviders: Array.isArray(raw.customProviders) ? raw.customProviders : [],
+  };
+  const user = currentUser();
+  if (user) {
+    migrateLegacyForAdmin(user);
+    const state = readUserState(user);
+    if (state.lastSessionId) merged.lastSessionId = state.lastSessionId;
+    else {
+      const items = listSessions(user);
+      merged.lastSessionId = items.length ? items[0].id : null;
+    }
+  }
+  return merged;
 }
 
 function saveSettings(patch) {
-  const next = { ...getSettings(), ...patch };
-  if (patch && patch.apiKeys) next.apiKeys = { ...patch.apiKeys };
+  const user = currentUser();
+  const incoming = { ...(patch || {}) };
+  if (user && Object.prototype.hasOwnProperty.call(incoming, 'lastSessionId')) {
+    try {
+      writeUserState(user, { lastSessionId: incoming.lastSessionId || null });
+    } catch {
+      /* تجاهل */
+    }
+    delete incoming.lastSessionId;
+  }
+  const next = { ...getSettings(), ...incoming };
+  if (incoming.apiKeys) next.apiKeys = { ...incoming.apiKeys };
   fs.writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf8');
   return next;
 }
 
-function sessionFile(id) {
+function sessionFileIn(dir, id) {
   const safe = String(id).replace(/[^a-zA-Z0-9_-]/g, '');
-  return path.join(sessionsDir(), `${safe}.json`);
+  return path.join(dir, `${safe}.json`);
 }
 
-function listSessions() {
-  const dir = sessionsDir();
+function sessionFile(id, email) {
+  return sessionFileIn(sessionsDir(email), id);
+}
+
+function listSessions(email) {
+  const dir = sessionsDir(email);
   const items = [];
   for (const file of fs.readdirSync(dir)) {
     if (!file.endsWith('.json')) continue;
@@ -99,15 +227,15 @@ function listSessions() {
   return items;
 }
 
-function getSession(id) {
+function getSession(id, email) {
   try {
-    return JSON.parse(fs.readFileSync(sessionFile(id), 'utf8'));
+    return JSON.parse(fs.readFileSync(sessionFile(id, email), 'utf8'));
   } catch {
     return null;
   }
 }
 
-function saveSession(session) {
+function saveSession(session, email) {
   if (!session || !session.id) throw new Error('جلسة غير صالحة');
   const clean = {
     id: session.id,
@@ -118,13 +246,13 @@ function saveSession(session) {
     workspace: session.workspace || null,
     messages: Array.isArray(session.messages) ? session.messages : [],
   };
-  fs.writeFileSync(sessionFile(session.id), JSON.stringify(clean, null, 2), 'utf8');
+  fs.writeFileSync(sessionFile(session.id, email), JSON.stringify(clean, null, 2), 'utf8');
   return clean;
 }
 
-function deleteSession(id) {
+function deleteSession(id, email) {
   try {
-    fs.unlinkSync(sessionFile(id));
+    fs.unlinkSync(sessionFile(id, email));
     return true;
   } catch {
     return false;
@@ -134,6 +262,8 @@ function deleteSession(id) {
 module.exports = {
   dataDir,
   cacheDir,
+  sessionsDir,
+  setUserResolver,
   DEFAULT_SETTINGS,
   getSettings,
   saveSettings,
