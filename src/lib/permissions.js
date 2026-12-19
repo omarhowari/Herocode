@@ -46,6 +46,49 @@ function normalizeCommand(cmd) {
   return String(cmd || '').trim().replace(/\s+/g, ' ');
 }
 
+function hasShellMeta(text) {
+  let quote = null;
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < s.length) i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '\n' || ch === '\r' || ch === '`') return true;
+    if (ch === '&' && s[i - 1] !== '>' && s[i - 1] !== '<') return true;
+    if ((ch === '$' || ch === '<') && s[i + 1] === '(') return true;
+  }
+  return false;
+}
+
+function commandProgram(cmd) {
+  const norm = normalizeCommand(cmd);
+  if (!norm) return '';
+  let token = '';
+  let rest = '';
+  if (norm[0] === '"' || norm[0] === "'") {
+    const q = norm[0];
+    const end = norm.indexOf(q, 1);
+    if (end < 0) return '';
+    token = norm.slice(1, end);
+    rest = norm.slice(end + 1).trim();
+  } else {
+    const sp = norm.indexOf(' ');
+    token = sp < 0 ? norm : norm.slice(0, sp);
+    rest = sp < 0 ? '' : norm.slice(sp + 1).trim();
+  }
+  if (!token || hasShellMeta(rest)) return '';
+  const base = token.replace(/\\/g, '/').split('/').pop().toLowerCase();
+  const clean = base.replace(/\.(exe|cmd|bat|com)$/i, '');
+  return /^[a-z0-9._-]+$/i.test(clean) ? clean : '';
+}
+
 function normalizeCwd(workspace, cwd) {
   const raw = String(cwd || '.').trim() || '.';
   return normPath(resolveTarget(workspace, raw));
@@ -101,17 +144,26 @@ function sanitizeRules(raw) {
   return out;
 }
 
-function ruleMatches(scope, rule) {
+function ruleMatches(scope, rule, broadCommand = false) {
   if (!scope || !rule || rule.kind !== scope.kind) return false;
-  if (scope.kind === 'command') return normalizeCommand(scope.match) === normalizeCommand(rule.match) && String(scope.cwd || '') === String(rule.cwd || '');
+  if (scope.kind === 'command') {
+    if (String(scope.cwd || '') !== String(rule.cwd || '')) return false;
+    const a = normalizeCommand(scope.match);
+    const b = normalizeCommand(rule.match);
+    if (a === b) return true;
+    if (!broadCommand) return false;
+    const pa = commandProgram(a);
+    const pb = commandProgram(b);
+    return Boolean(pa && pb && pa === pb);
+  }
   return scope.match === rule.match;
 }
 
 function matchRules(rules, scope) {
   const clean = sanitizeRules(rules);
   if (!scope) return null;
-  if (clean.deny.some((r) => ruleMatches(scope, r))) return 'deny';
-  if (clean.allow.some((r) => ruleMatches(scope, r))) return 'allow';
+  if (clean.deny.some((r) => ruleMatches(scope, r, false))) return 'deny';
+  if (clean.allow.some((r) => ruleMatches(scope, r, true))) return 'allow';
   return null;
 }
 
@@ -154,6 +206,7 @@ module.exports = {
   normalizeDecision,
   decisionApproved,
   scopeForRequest,
+  commandProgram,
   ruleKey,
   sanitizeRules,
   matchRules,
