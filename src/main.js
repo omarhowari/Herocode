@@ -297,6 +297,14 @@ ipcMain.handle('files:reveal', (_e, relPath) => {
 ipcMain.handle('sessions:list', () => store.listSessions());
 ipcMain.handle('sessions:get', (_e, id) => store.getSession(id));
 ipcMain.handle('sessions:save', (_e, session) => store.saveSession(session));
+ipcMain.on('sessions:save-sync', (e, session) => {
+  try {
+    store.saveSession(session);
+    e.returnValue = true;
+  } catch {
+    e.returnValue = false;
+  }
+});
 ipcMain.handle('sessions:delete', (_e, id) => store.deleteSession(id));
 
 /* ------------------------- الذاكرة والتعلّم ------------------------- */

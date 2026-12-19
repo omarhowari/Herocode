@@ -1015,6 +1015,65 @@
     }, 250);
   }
 
+  /* لقطة كاملة للجلسة تشمل الرد الجاري حتى لا يضيع عند إغلاق التطبيق أثناء التوليد */
+  function liveSnapshotMessages() {
+    const base = state.current && Array.isArray(state.current.messages) ? state.current.messages.slice() : [];
+    const live = state.live;
+    if (!live) return base;
+    const steps = Array.isArray(live.steps) ? live.steps : [];
+    const kept = [];
+    for (let i = 0; i < steps.length; i++) {
+      const m = steps[i];
+      if (!m) continue;
+      if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+        const ids = m.tool_calls.map((tc) => tc && tc.id).filter(Boolean);
+        const answered = ids.every((id) => steps.slice(i + 1).some((x) => x && x.role === 'tool' && x.tool_call_id === id));
+        if (!answered) continue;
+      }
+      if (m.role === 'tool') {
+        const hasCall = kept.some(
+          (x) => x && x.role === 'assistant' && Array.isArray(x.tool_calls) && x.tool_calls.some((tc) => tc && tc.id === m.tool_call_id)
+        );
+        if (!hasCall) continue;
+      }
+      kept.push(m);
+    }
+    const text = String(live.text || '');
+    const reasoning = String(live.reasoning || '');
+    if (text.trim() || reasoning.trim()) {
+      const partial = { role: 'assistant', content: text };
+      if (reasoning.trim()) partial.reasoning = reasoning;
+      if (live.activeModel && live.activeModel.name) partial.model = live.activeModel.name;
+      if (live.activeModel && live.activeModel.key) partial.modelKey = live.activeModel.key;
+      kept.push(partial);
+    }
+    return base.concat(kept);
+  }
+
+  let liveSaveTimer = 0;
+  function persistLiveSoon() {
+    if (!state.current) return;
+    clearTimeout(liveSaveTimer);
+    liveSaveTimer = setTimeout(() => {
+      if (!state.current) return;
+      const snap = { ...state.current, messages: liveSnapshotMessages(), updatedAt: Date.now() };
+      api.saveSession(snap).catch(() => {});
+    }, 600);
+  }
+
+  function flushCurrentSession() {
+    if (!state.current) return;
+    clearTimeout(saveTimer);
+    clearTimeout(liveSaveTimer);
+    const snap = { ...state.current, messages: liveSnapshotMessages(), updatedAt: Date.now() };
+    try {
+      if (typeof api.saveSessionSync === 'function') api.saveSessionSync(snap);
+      else api.saveSession(snap).catch(() => {});
+    } catch {
+      /* تجاهل */
+    }
+  }
+
   function makeBlankSession() {
     return {
       id: uid(),
@@ -1277,7 +1336,9 @@
       if (state.current && state.current.id === session.id) {
         state.running = false;
         state.live = null;
+        session.updatedAt = Date.now();
         state.banner = { kind: 'error', text: cleanErr(err) };
+        api.saveSession(session).then(refreshSessions).catch(() => {});
         renderAll();
       }
     }
@@ -1397,6 +1458,17 @@
         break;
       default:
         break;
+    }
+    if (
+      ev.type === 'text-delta' ||
+      ev.type === 'reasoning-delta' ||
+      ev.type === 'assistant-complete' ||
+      ev.type === 'tool-complete' ||
+      ev.type === 'model-switch' ||
+      ev.type === 'notice' ||
+      ev.type === 'error'
+    ) {
+      persistLiveSoon();
     }
   }
 
@@ -2926,6 +2998,11 @@
     renderAll();
     els.input.focus();
   }
+
+  window.addEventListener('beforeunload', flushCurrentSession);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushCurrentSession();
+  });
 
   document.addEventListener('DOMContentLoaded', () => {
     init().catch((err) => {

@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('api', {
   listSessions: () => ipcRenderer.invoke('sessions:list'),
   getSession: (id) => ipcRenderer.invoke('sessions:get', id),
   saveSession: (session) => ipcRenderer.invoke('sessions:save', session),
+  saveSessionSync: (session) => ipcRenderer.sendSync('sessions:save-sync', session),
   deleteSession: (id) => ipcRenderer.invoke('sessions:delete', id),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   setWindowTheme: (dark) => ipcRenderer.invoke('window:theme', Boolean(dark)),
