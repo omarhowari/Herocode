@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { app } = require('electron');
 const authConfig = require('./auth-config');
+const permissions = require('./permissions');
 
 let baseDir = null;
 let userResolver = null;
@@ -135,6 +136,7 @@ const DEFAULT_SETTINGS = {
   freeLlmUrl: 'http://127.0.0.1:31415/v1',
   updateUrl: '',
   autoApproveEdits: false,
+  approvalRules: { allow: [], deny: [] },
   autoModel: true,
   autoFailover: true,
   routeTier: 'auto',
@@ -163,6 +165,7 @@ function getSettings() {
     ...raw,
     apiKeys: { ...(raw.apiKeys || {}) },
     customProviders: Array.isArray(raw.customProviders) ? raw.customProviders : [],
+    approvalRules: permissions.sanitizeRules(raw.approvalRules),
   };
   const user = currentUser();
   if (user) {
@@ -190,6 +193,7 @@ function saveSettings(patch) {
   }
   const next = { ...getSettings(), ...incoming };
   if (incoming.apiKeys) next.apiKeys = { ...incoming.apiKeys };
+  next.approvalRules = permissions.sanitizeRules(next.approvalRules);
   fs.writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf8');
   return next;
 }

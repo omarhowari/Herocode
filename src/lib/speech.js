@@ -99,4 +99,26 @@ async function transcribe({ audio, mime, settings }) {
   throw e;
 }
 
-module.exports = { transcribe };
+/* توليد صوت طبيعي للردود الصوتية عبر Google Translate TTS (بدون مفتاح) مع مهلة قصيرة.
+   عند فشل الشبكة يعيد الرندرر تلقائياً إلى أصوات النظام المحلية. */
+async function synthesizeSpeech({ text, lang }) {
+  const clean = String(text || '').trim();
+  if (!clean) throw new Error('النص فارغ');
+  const voiceLang = String(lang || 'ar').toLowerCase();
+  const tl = voiceLang.startsWith('en') ? 'en' : voiceLang.startsWith('fr') ? 'fr' : voiceLang.startsWith('tr') ? 'tr' : 'ar';
+  const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(clean.slice(0, 200))}`;
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+      Accept: '*/*',
+      Referer: 'https://translate.google.com/',
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!buf.length) throw new Error('تعذّر توليد الصوت');
+  return { ok: true, mime: res.headers.get('content-type') || 'audio/mpeg', audio: buf.toString('base64') };
+}
+
+module.exports = { transcribe, synthesizeSpeech };

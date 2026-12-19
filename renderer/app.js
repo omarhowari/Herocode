@@ -63,6 +63,8 @@
       error: '',
       speechFinish: null,
       speakSkip: false,
+      audioEl: null,
+      vadReadyAt: 0,
     },
   };
 
@@ -343,13 +345,22 @@
           approval.contentLength > 8000 ? '\n… (المحتوى مقتطع)' : ''
         }</div>`;
       }
+      const scopeHint =
+        approval.kind === 'command'
+          ? 'دائماً = نفس الأمر في نفس المجلد · للجلسة = نفس الإجراء حتى إغلاق التطبيق · رفض دائماً = منع هذا الأمر لاحقاً'
+          : 'دائماً = هذا الملف فقط · للجلسة = هذا الملف حتى إغلاق التطبيق · رفض دائماً = منع تعديل هذا الملف لاحقاً';
+      const dataAttrs = `data-approval-id="${escapeHtml(approval.id)}" data-tc="${escapeHtml(tc.id)}"`;
       approvalHtml = `<div class="approval-bar">
         <div class="approval-title">⚠ ${escapeHtml(title)}</div>
         ${detail}
         <div class="approval-actions">
-          <button class="btn-approve" type="button" data-approve="${escapeHtml(approval.id)}" data-tc="${escapeHtml(tc.id)}">موافقة</button>
-          <button class="btn-reject" type="button" data-reject="${escapeHtml(approval.id)}" data-tc="${escapeHtml(tc.id)}">رفض</button>
+          <button class="btn-approve" type="button" ${dataAttrs} data-ap-decision="once">موافقة مرة واحدة</button>
+          <button class="btn-always" type="button" ${dataAttrs} data-ap-decision="always">السماح دائماً</button>
+          <button class="btn-session" type="button" ${dataAttrs} data-ap-decision="session">السماح للجلسة</button>
+          <button class="btn-reject" type="button" ${dataAttrs} data-ap-decision="reject">رفض</button>
+          <button class="btn-deny" type="button" ${dataAttrs} data-ap-decision="deny">رفض دائماً</button>
         </div>
+        <div class="approval-scope-hint">${escapeHtml(scopeHint)}</div>
       </div>`;
     } else if (resolved !== undefined && result === null) {
       approvalHtml = `<div style="padding:8px 13px 10px"><div class="approval-resolved ${resolved ? 'yes' : 'no'}">${
@@ -957,12 +968,27 @@
     const synth = window.speechSynthesis;
     if (!synth) return null;
     const voices = synth.getVoices() || [];
+    if (!voices.length) return null;
     const norm = (l) => String(l || '').replace('_', '-').toLowerCase();
     const want = norm(state.settings.voiceLang || 'ar-SA');
-    let voice = voices.find((x) => norm(x.lang) === want);
-    if (!voice) voice = voices.find((x) => norm(x.lang).startsWith(want.split('-')[0]));
-    if (!voice && want.startsWith('ar')) voice = voices.find((x) => /^ar/i.test(x.lang));
-    return voice || null;
+    const base = want.split('-')[0];
+    const scored = voices
+      .map((v) => {
+        const l = norm(v.lang);
+        const n = String(v.name || '');
+        let score = 0;
+        if (l === want) score += 60;
+        else if (l.startsWith(base + '-')) score += 40;
+        else if (l === base) score += 30;
+        else if (!base || !l.startsWith(base)) score -= 100;
+        if (base === 'ar' && /^ar-(sy|lb|jo|ps|eg|sa)$/i.test(l)) score += 14;
+        if (/natural|neural|online|premium|enhanced/i.test(n)) score += 18;
+        if (v.localService) score += 2;
+        return { v, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+    return scored.length ? scored[0].v : null;
   }
 
   function stopSpeaking() {
@@ -1144,6 +1170,7 @@
     if (state.modal) closeModal();
     if (state.voice.rec) stopRecording(true);
     stopSpeaking();
+    stopCallAudio();
 
     stopCallTimers();
     const token = c.run + 1;
@@ -1174,6 +1201,8 @@
       error: '',
       speechFinish: null,
       speakSkip: false,
+      audioEl: null,
+      vadReadyAt: 0,
     });
     renderCall();
 
@@ -1190,7 +1219,13 @@
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: { ideal: 1 },
+          sampleRate: { ideal: 48000 },
+        },
       });
     } catch (err) {
       if (!c.active || c.run !== token) return;
@@ -1256,6 +1291,7 @@
       }
     }
     stopSpeaking();
+    stopCallAudio();
     if (state.running && state.current) {
       api.stopChat(state.current.id).catch(() => {});
     }
@@ -1354,7 +1390,9 @@
     }
     let rec;
     try {
-      rec = new MediaRecorder(c.stream, c.mime ? { mimeType: c.mime } : undefined);
+      const recOpts = { audioBitsPerSecond: 128000 };
+      if (c.mime) recOpts.mimeType = c.mime;
+      rec = new MediaRecorder(c.stream, recOpts);
     } catch (err) {
       c.phase = 'error';
       c.error = 'تعذّر بدء التسجيل: ' + cleanErr(err);
@@ -1369,6 +1407,7 @@
     c.speechHold = 0;
     c.silenceSince = 0;
     c.recStartedAt = Date.now();
+    c.vadReadyAt = Date.now() + 120;
     rec.ondataavailable = (e) => {
       if (c.rec === rec && e.data && e.data.size) c.chunks.push(e.data);
     };
@@ -1389,7 +1428,7 @@
     c.recMaxTimer = setTimeout(() => {
       if (!c.active || c.run !== token || c.rec !== rec) return;
       stopCallRecording(!c.heardSpeech);
-    }, 30000);
+    }, 45000);
   }
 
   function stopCallRecording(cancel) {
@@ -1426,14 +1465,21 @@
     } catch {
       return;
     }
-    const target = Math.min(1, rms * 7);
+    const target = Math.min(1, rms * 8.5);
     c.level = c.level * 0.55 + target * 0.45;
     if (els.callScreen) els.callScreen.style.setProperty('--call-level', c.level.toFixed(3));
-    const threshold = Math.max(0.02, c.noiseFloor * 3.2);
+    const threshold = Math.max(0.014, c.noiseFloor * 2.6 + 0.002);
+    if (now < (c.vadReadyAt || 0)) {
+      if (rms < 0.035) {
+        c.noiseFloor = Math.min(0.06, c.noiseFloor * 0.65 + rms * 0.35);
+      }
+      c.silenceSince = 0;
+      return;
+    }
     if (!c.heardSpeech) {
       if (rms >= threshold) {
         if (!c.speechHold) c.speechHold = now;
-        if (now - c.speechHold >= 140) {
+        if (now - c.speechHold >= 120) {
           c.heardSpeech = true;
           c.silenceSince = 0;
           c.transcript = '';
@@ -1442,12 +1488,12 @@
         }
       } else {
         c.speechHold = 0;
-        c.noiseFloor = c.noiseFloor * 0.94 + rms * 0.06;
+        c.noiseFloor = Math.min(0.06, c.noiseFloor * 0.94 + rms * 0.06);
       }
     } else {
       if (rms >= threshold * 0.55) c.silenceSince = 0;
       else if (!c.silenceSince) c.silenceSince = now;
-      if (c.silenceSince && now - c.silenceSince >= 950) {
+      if (c.silenceSince && now - c.silenceSince >= 1500) {
         stopCallRecording(false);
       }
     }
@@ -1612,18 +1658,71 @@
     return out;
   }
 
-  async function speakCallReply(text, token) {
+  function stopCallAudio() {
     const c = state.call;
-    if (!c.active || c.run !== token) return;
+    const audio = c.audioEl;
+    c.audioEl = null;
+    if (!audio) return;
+    try {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.removeAttribute('src');
+      if (typeof audio.load === 'function') audio.load();
+    } catch {
+      /* تجاهل */
+    }
+  }
+
+  function playCallAudio(base64, mime, token) {
+    const c = state.call;
+    if (!c.active || c.run !== token || c.speakSkip || !base64) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      let guard = 0;
+      let audio = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(guard);
+        if (audio) {
+          audio.onended = null;
+          audio.onerror = null;
+        }
+        if (c.audioEl === audio) c.audioEl = null;
+        if (c.speechFinish === finish) c.speechFinish = null;
+        resolve();
+      };
+      try {
+        audio = new Audio(`data:${mime || 'audio/mpeg'};base64,${base64}`);
+        c.audioEl = audio;
+        c.speechFinish = finish;
+        audio.onended = finish;
+        audio.onerror = finish;
+        guard = setTimeout(finish, Math.max(12000, Math.round(String(base64).length * 0.35)));
+        const started = audio.play();
+        if (started && typeof started.catch === 'function') started.catch(() => finish());
+      } catch {
+        finish();
+      }
+    });
+  }
+
+  async function speakCallLocalParts(parts, startIndex, token) {
+    const c = state.call;
     const synth = window.speechSynthesis;
     if (!synth || typeof SpeechSynthesisUtterance === 'undefined') {
-      toast('قراءة النصوص بصوت عالٍ غير مدعومة على هذا النظام', 'warn');
+      if (startIndex === 0) toast('قراءة النصوص بصوت عالٍ غير مدعومة على هذا النظام', 'warn');
       return;
     }
-    const clean = speakableText(text, 2600);
-    if (!clean) return;
-    const parts = splitSpeech(clean, 210);
-    for (const part of parts) {
+    const voice = pickVoice();
+    const lang = state.settings.voiceLang || (voice && voice.lang) || 'ar-SA';
+    try {
+      synth.cancel();
+    } catch {
+      /* تجاهل */
+    }
+    for (let i = startIndex; i < parts.length; i++) {
       if (!c.active || c.run !== token || c.speakSkip) break;
       await new Promise((resolve) => {
         let guard = 0;
@@ -1636,24 +1735,51 @@
           resolve();
         };
         try {
-          synth.cancel();
-          const u = new SpeechSynthesisUtterance(part);
-          const voice = pickVoice();
+          const u = new SpeechSynthesisUtterance(parts[i]);
           if (voice) u.voice = voice;
-          u.lang = state.settings.voiceLang || (voice && voice.lang) || 'ar-SA';
-          u.rate = 1.05;
-          u.pitch = 1.02;
+          u.lang = lang;
+          u.rate = 1.0;
+          u.pitch = 1.0;
           u.onend = finish;
           u.onerror = finish;
           c.speechFinish = finish;
-          guard = setTimeout(finish, Math.max(6000, part.length * 280 + 3500));
+          guard = setTimeout(finish, Math.max(6000, parts[i].length * 280 + 3500));
           synth.speak(u);
         } catch {
           finish();
         }
       });
     }
-    c.speechFinish = null;
+  }
+
+  async function speakCallReply(text, token) {
+    const c = state.call;
+    if (!c.active || c.run !== token) return;
+    const clean = speakableText(text, 3200);
+    if (!clean) return;
+    const parts = splitSpeech(clean, 180);
+    const lang = state.settings.voiceLang || 'ar-SA';
+    if (!(api && typeof api.synthesizeSpeech === 'function') || !parts.length) {
+      await speakCallLocalParts(parts, 0, token);
+      return;
+    }
+    const fetchPart = (idx) =>
+      Promise.resolve()
+        .then(() => api.synthesizeSpeech({ text: parts[idx], lang }))
+        .catch(() => null);
+    let pending = fetchPart(0);
+    for (let i = 0; i < parts.length; i++) {
+      if (!c.active || c.run !== token || c.speakSkip) return;
+      const res = await pending;
+      if (!c.active || c.run !== token || c.speakSkip) return;
+      if (!res || !res.ok || !res.audio) {
+        await speakCallLocalParts(parts, i, token);
+        return;
+      }
+      const next = i + 1 < parts.length ? fetchPart(i + 1) : null;
+      await playCallAudio(res.audio, res.mime, token);
+      pending = next;
+    }
   }
 
   function interruptCallSpeech() {
@@ -1669,6 +1795,7 @@
         /* تجاهل */
       }
     }
+    stopCallAudio();
     stopSpeaking();
   }
 
@@ -2075,16 +2202,20 @@
     toast('جارٍ إيقاف الطلب…', 'info', 1600);
   }
 
-  async function respondApproval(approvalId, tcId, approved) {
+  async function respondApproval(approvalId, tcId, decision) {
     const live = state.live;
     if (!live) return;
     const ap = live.approvals.get(tcId);
     if (!ap || ap.id !== approvalId) return;
+    const approved = decision === 'once' || decision === 'always' || decision === 'session';
     live.approvals.delete(tcId);
     live.resolved.set(tcId, approved);
     renderMessages();
     try {
-      await api.respondApproval(approvalId, approved);
+      await api.respondApproval(approvalId, decision);
+      if (decision === 'always') toast('تم السماح دائماً — حُفظت القاعدة في الإعدادات', 'success', 2600);
+      else if (decision === 'deny') toast('تم الرفض دائماً — حُفظت القاعدة في الإعدادات', 'info', 2600);
+      else if (decision === 'session') toast('تم السماح لهذه الجلسة فقط', 'success', 2200);
     } catch (err) {
       toast(cleanErr(err), 'error');
     }
@@ -2998,6 +3129,32 @@
               </div>
             </div>
             <div class="set-section">
+              <h3>صلاحيات الوصول والموافقة</h3>
+              <div class="set-row plain">
+                <span class="sr-name">موافقة تلقائية على تعديل الملفات</span>
+                <span class="sr-tag">عند التفعيل تُكتب الملفات وتُعدَّل دون طلب موافقة. أوامر الطرفية تبقى خاضعة لقواعد الموافقة.</span>
+                <input type="checkbox" id="set-auto-edits" ${s.autoApproveEdits ? 'checked' : ''} style="accent-color: var(--green); width: 16px; height: 16px" />
+              </div>
+              ${(() => {
+                const rules = s.approvalRules || { allow: [], deny: [] };
+                const rows = [];
+                for (const type of ['allow', 'deny']) {
+                  for (const r of rules[type] || []) {
+                    rows.push(`<div class="perm-item">
+                      <span class="perm-badge ${type}">${type === 'allow' ? 'سماح' : 'رفض'}</span>
+                      <span class="ci-name" title="${escapeHtml(r.label || r.match || '')}">${escapeHtml(r.label || r.match || '')}</span>
+                      <button class="btn-mini" type="button" data-del-perm="${escapeHtml(r.id)}" data-perm-type="${type}">حذف</button>
+                    </div>`);
+                  }
+                }
+                return rows.length
+                  ? `<div class="perm-list">${rows.join('')}</div>
+                     <button class="btn-mini" type="button" data-clear-approval-rules>مسح كل الصلاحيات المحفوظة</button>`
+                  : '<p class="step-hint">لا توجد صلاحيات محفوظة حالياً — ستظهر هنا بعد اختيار «السماح دائماً» أو «رفض دائماً» في أي طلب إذن.</p>';
+              })()}
+              <span class="sr-tag" style="display:block">خيارات الموافقة في كل طلب: موافقة مرة واحدة · السماح دائماً · السماح للجلسة · رفض · رفض دائماً.</span>
+            </div>
+            <div class="set-section">
               <h3>عام</h3>
               <div class="set-row plain">
                 <span class="sr-name">المظهر</span>
@@ -3006,11 +3163,6 @@
                   <button type="button" class="${s.theme !== 'light' ? 'active' : ''}" data-theme-set="dark">داكن</button>
                   <button type="button" class="${s.theme === 'light' ? 'active' : ''}" data-theme-set="light">فاتح</button>
                 </div>
-              </div>
-              <div class="set-row plain">
-                <span class="sr-name">موافقة تلقائية على تعديل الملفات</span>
-                <span class="sr-tag">عند التفعيل تُكتب الملفات وتُعدَّل دون طلب موافقة. أوامر الطرفية تبقى تحتاج موافقة دائماً.</span>
-                <input type="checkbox" id="set-auto-edits" ${s.autoApproveEdits ? 'checked' : ''} style="accent-color: var(--green); width: 16px; height: 16px" />
               </div>
             </div>
           </div>
@@ -3150,6 +3302,25 @@
           state.settings = await api.setSettings({ autoApproveEdits: auto.checked });
           renderHeader();
           toast(auto.checked ? 'تم تفعيل الموافقة التلقائية على تعديل الملفات' : 'تم تعطيل الموافقة التلقائية', 'info', 2200);
+        });
+      }
+      root.querySelectorAll('[data-del-perm]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const type = b.dataset.permType === 'deny' ? 'deny' : 'allow';
+          const rules = state.settings.approvalRules || { allow: [], deny: [] };
+          const next = { allow: [...(rules.allow || [])], deny: [...(rules.deny || [])] };
+          next[type] = next[type].filter((r) => r.id !== b.dataset.delPerm);
+          state.settings = await api.setSettings({ approvalRules: next });
+          renderModal();
+          toast('تم حذف الصلاحية', 'success', 2000);
+        });
+      });
+      const clearPerms = root.querySelector('[data-clear-approval-rules]');
+      if (clearPerms) {
+        clearPerms.addEventListener('click', async () => {
+          state.settings = await api.setSettings({ approvalRules: { allow: [], deny: [] } });
+          renderModal();
+          toast('تم مسح كل الصلاحيات المحفوظة', 'success', 2200);
         });
       }
       const autoModel = $('#set-auto-model');
@@ -3438,14 +3609,9 @@
     });
 
     els.chatInner.addEventListener('click', async (e) => {
-      const approve = e.target.closest('[data-approve]');
-      if (approve) {
-        respondApproval(approve.dataset.approve, approve.dataset.tc, true);
-        return;
-      }
-      const reject = e.target.closest('[data-reject]');
-      if (reject) {
-        respondApproval(reject.dataset.reject, reject.dataset.tc, false);
+      const apBtn = e.target.closest('[data-ap-decision]');
+      if (apBtn) {
+        respondApproval(apBtn.dataset.approvalId, apBtn.dataset.tc, apBtn.dataset.apDecision);
         return;
       }
       const rateBtn = e.target.closest('[data-rate]');

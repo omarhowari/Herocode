@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const permissions = require('./permissions');
 
 const PORT = 31417;
 const MAX_BODY = 1024 * 1024;
@@ -228,7 +229,11 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         break;
       case 'approval-resolved': {
         if (l.approval && l.approval.id === ev.approvalId) {
-          l.resolved.push({ tcId: l.approval.toolCallId, approved: Boolean(ev.approved) });
+          l.resolved.push({
+            tcId: l.approval.toolCallId,
+            approved: Boolean(ev.approved),
+            decision: ev.decision || (ev.approved ? 'once' : 'reject'),
+          });
           l.approval = null;
         }
         break;
@@ -623,14 +628,19 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         const body = await readBody(req);
         const approvalId = String(body.approvalId || '');
         if (!approvalId) return json(res, 400, { error: 'طلب غير صالح' });
+        const rawDecision = body.decision !== undefined ? body.decision : body.approved;
+        const decision = permissions.normalizeDecision(rawDecision);
+        if (!decision) return json(res, 400, { error: 'خيار موافقة غير صالح' });
+        const approved = permissions.decisionApproved(decision);
+        const cbValue = decision === 'once' ? true : decision === 'reject' ? false : decision;
         let ok = false;
         try {
-          ok = Boolean(resolveApproval(approvalId, Boolean(body.approved)));
+          ok = Boolean(resolveApproval(approvalId, cbValue));
         } catch {
           ok = false;
         }
-        if (ok) broadcast({ type: 'approval-resolved', sessionId: sid, approvalId, approved: Boolean(body.approved) });
-        return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'انتهت صلاحية طلب الموافقة' });
+        if (ok) broadcast({ type: 'approval-resolved', sessionId: sid, approvalId, approved, decision });
+        return json(res, ok ? 200 : 404, ok ? { ok: true, decision, approved } : { error: 'انتهت صلاحية طلب الموافقة' });
       }
     }
 

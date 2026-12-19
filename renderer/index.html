@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self' data: blob:"
     />
     <title>Hero Code</title>
     <link rel="stylesheet" href="styles.css" />
@@ -148,9 +148,30 @@
           <span class="call-ring ring-b" aria-hidden="true"></span>
           <span class="call-ring ring-c" aria-hidden="true"></span>
           <div class="call-orb" id="call-orb" aria-hidden="true">
-            <svg viewBox="0 0 32 32">
-              <path d="M11.6 9.4 L6.4 16 L11.6 22.6 M20.4 9.4 L25.6 16 L20.4 22.6" fill="none" stroke="#f7f4f0" stroke-opacity=".92" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
-              <polygon points="16,12.6 16.88,14.79 19.23,14.95 17.43,16.46 18,18.75 16,17.5 14,18.75 14.57,16.46 12.77,14.95 15.12,14.79" fill="#f2d9a0" />
+            <svg viewBox="8 4 152 120" role="img" aria-label="خريطة سورية بالعلم السوري الجديد">
+              <defs>
+                <clipPath id="syria-flag-clip">
+                  <path d="M24 34 C30 25 38 22 46 18 C58 12 74 11 88 16 C102 20 116 24 130 22 C141 21 151 27 155 38 C158 46 155 55 150 61 C141 72 132 84 120 94 C110 102 100 110 90 114 C80 116 70 111 60 110 C48 109 36 103 29 94 C22 85 18 75 17 65 C16 58 19 54 23 50 C25 46 23 40 24 34 Z" />
+                </clipPath>
+              </defs>
+              <g clip-path="url(#syria-flag-clip)">
+                <rect x="0" y="0" width="176" height="48" fill="#0b7a3e" />
+                <rect x="0" y="48" width="176" height="34" fill="#f8f6f1" />
+                <rect x="0" y="82" width="176" height="60" fill="#12171a" />
+                <g fill="#d21f2b">
+                  <polygon transform="translate(60 65)" points="0,-7.2 1.7,-2.5 6.65,-2.2 2.8,0.9 4.1,5.7 0,3 -4.1,5.7 -2.8,0.9 -6.65,-2.2 -1.7,-2.5" />
+                  <polygon transform="translate(86 65)" points="0,-7.2 1.7,-2.5 6.65,-2.2 2.8,0.9 4.1,5.7 0,3 -4.1,5.7 -2.8,0.9 -6.65,-2.2 -1.7,-2.5" />
+                  <polygon transform="translate(112 65)" points="0,-7.2 1.7,-2.5 6.65,-2.2 2.8,0.9 4.1,5.7 0,3 -4.1,5.7 -2.8,0.9 -6.65,-2.2 -1.7,-2.5" />
+                </g>
+              </g>
+              <path
+                d="M24 34 C30 25 38 22 46 18 C58 12 74 11 88 16 C102 20 116 24 130 22 C141 21 151 27 155 38 C158 46 155 55 150 61 C141 72 132 84 120 94 C110 102 100 110 90 114 C80 116 70 111 60 110 C48 109 36 103 29 94 C22 85 18 75 17 65 C16 58 19 54 23 50 C25 46 23 40 24 34 Z"
+                fill="none"
+                stroke="#f7f4f0"
+                stroke-opacity=".9"
+                stroke-width="2.6"
+                stroke-linejoin="round"
+              />
             </svg>
           </div>
         </div>

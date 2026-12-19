@@ -362,7 +362,8 @@
     document.getElementById('msgs').addEventListener('click', (e) => {
       const b = e.target.closest('[data-approval]');
       if (!b || b.disabled) return;
-      respondApproval(b.dataset.approval, b.dataset.yes === '1', b);
+      const fallback = b.dataset.yes === '1' ? 'once' : b.dataset.yes === '0' ? 'reject' : 'once';
+      respondApproval(b.dataset.approval, b.dataset.decision || fallback, b);
     });
   }
 
@@ -430,12 +431,21 @@
       detail = JSON.stringify(a, null, 2).slice(0, 1500);
     }
     if (detail.length > 2500) detail = detail.slice(0, 2500) + '\n… (مقتطع)';
+    const hint =
+      a.kind === 'command'
+        ? 'دائماً = نفس الأمر في نفس المجلد · للجلسة = حتى إغلاق التطبيق · رفض دائماً = منع هذا الأمر لاحقاً'
+        : 'دائماً = هذا الملف فقط · للجلسة = حتى إغلاق التطبيق · رفض دائماً = منع تعديل هذا الملف لاحقاً';
+    const id = escapeHtml(a.id);
     return `<div class="approval-card">
       <div class="ap-title">${escapeHtml(title)}</div>
       <div class="ap-detail">${escapeHtml(detail)}</div>
+      <div class="ap-hint">${escapeHtml(hint)}</div>
       <div class="ap-actions">
-        <button class="btn-approve" type="button" data-approval="${escapeHtml(a.id)}" data-yes="1">موافقة</button>
-        <button class="btn-reject" type="button" data-approval="${escapeHtml(a.id)}" data-yes="0">رفض</button>
+        <button class="btn-approve" type="button" data-approval="${id}" data-decision="once">موافقة مرة واحدة</button>
+        <button class="btn-always" type="button" data-approval="${id}" data-decision="always">السماح دائماً</button>
+        <button class="btn-session" type="button" data-approval="${id}" data-decision="session">السماح للجلسة</button>
+        <button class="btn-reject" type="button" data-approval="${id}" data-decision="reject">رفض</button>
+        <button class="btn-deny" type="button" data-approval="${id}" data-decision="deny">رفض دائماً</button>
       </div>
     </div>`;
   }
@@ -565,15 +575,25 @@
     }
   }
 
-  async function respondApproval(approvalId, approved, btnEl) {
+  async function respondApproval(approvalId, decision, btnEl) {
     const card = btnEl.closest('.approval-card');
     if (card) card.querySelectorAll('button').forEach((b) => (b.disabled = true));
     try {
       await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/approval', {
         method: 'POST',
-        body: { approvalId, approved },
+        body: { approvalId, decision },
       });
-      toast(approved ? 'تمت الموافقة' : 'تم الرفض');
+      const msg =
+        decision === 'always'
+          ? 'تمت الموافقة دائماً'
+          : decision === 'session'
+            ? 'تمت الموافقة لهذه الجلسة'
+            : decision === 'deny'
+              ? 'تم الرفض دائماً'
+              : decision === 'reject'
+                ? 'تم الرفض'
+                : 'تمت الموافقة';
+      toast(msg);
     } catch (err) {
       toast(String((err && err.message) || err));
     }

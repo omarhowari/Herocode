@@ -7,7 +7,8 @@ const { getCatalog } = require('./lib/catalog');
 const { ensureGateway } = require('./lib/gateway');
 const { runAgent } = require('./lib/agent');
 const { defaultOutputDir } = require('./lib/tools');
-const { transcribe } = require('./lib/speech');
+const { transcribe, synthesizeSpeech } = require('./lib/speech');
+const permissions = require('./lib/permissions');
 const { readAttachments } = require('./lib/attach');
 const { checkForUpdate, installUpdate } = require('./lib/updater');
 const { createRemote } = require('./lib/remote');
@@ -38,7 +39,8 @@ app.setPath('userData', process.env.HERO_USERDATA || path.join(app.getPath('appD
 let mainWindow = null;
 let remote = null;
 const activeRuns = new Map(); // sessionId -> AbortController
-const pendingApprovals = new Map(); // approvalId -> { resolve, sessionId, emit }
+const pendingApprovals = new Map(); // approvalId -> { resolve, sessionId, sender, scope, workspace, label }
+const sessionGrants = new Map(); // sessionId -> Set(ruleKey) للسماح طوال الجلسة
 
 function sendEvent(sender, ev) {
   try {
@@ -313,7 +315,10 @@ ipcMain.on('sessions:save-sync', (e, session) => {
     e.returnValue = false;
   }
 });
-ipcMain.handle('sessions:delete', (_e, id) => store.deleteSession(id));
+ipcMain.handle('sessions:delete', (_e, id) => {
+  sessionGrants.delete(id);
+  return store.deleteSession(id);
+});
 
 /* ------------------------- الذاكرة والتعلّم ------------------------- */
 
@@ -376,12 +381,42 @@ ipcMain.handle('window:theme', (_e, dark) => {
   }
 });
 
-function resolveApprovalById(approvalId, approved) {
+function saveApprovalRule(type, scope, label) {
+  const rules = permissions.sanitizeRules(store.getSettings().approvalRules);
+  const next = permissions.withRule(rules, type, scope, label);
+  try {
+    store.saveSettings({ approvalRules: next });
+  } catch {
+    /* تجاهل فشل الحفظ */
+  }
+  return next;
+}
+
+function grantSessionScope(sessionId, scope) {
+  if (!sessionId || !scope) return;
+  const key = permissions.ruleKey(scope);
+  if (!key) return;
+  let set = sessionGrants.get(sessionId);
+  if (!set) {
+    set = new Set();
+    sessionGrants.set(sessionId, set);
+  }
+  set.add(key);
+}
+
+function resolveApprovalById(approvalId, decisionInput) {
   const p = pendingApprovals.get(approvalId);
   if (!p) return false;
+  const decision = permissions.normalizeDecision(decisionInput) || 'reject';
+  const approved = permissions.decisionApproved(decision);
+  if (p.scope) {
+    if (decision === 'always') saveApprovalRule('allow', p.scope, p.label);
+    else if (decision === 'deny') saveApprovalRule('deny', p.scope, p.label);
+    else if (decision === 'session') grantSessionScope(p.sessionId, p.scope);
+  }
   pendingApprovals.delete(approvalId);
-  sendEvent(p.sender, { type: 'approval-resolved', sessionId: p.sessionId, approvalId, approved: Boolean(approved) });
-  p.resolve(Boolean(approved));
+  sendEvent(p.sender, { type: 'approval-resolved', sessionId: p.sessionId, approvalId, approved, decision });
+  p.resolve(approved);
   return true;
 }
 
@@ -403,8 +438,8 @@ function stopSession(sessionId) {
 }
 
 ipcMain.handle('approval:respond', (_e, payload) => {
-  const { approvalId, approved } = payload || {};
-  return resolveApprovalById(approvalId, approved);
+  const { approvalId, approved, decision } = payload || {};
+  return resolveApprovalById(approvalId, decision !== undefined ? decision : approved);
 });
 
 ipcMain.handle('chat:stop', (_e, payload) => {
@@ -416,6 +451,19 @@ ipcMain.handle('speech:transcribe', async (_e, payload) => {
   const raw = payload && payload.audio;
   const audio = Buffer.isBuffer(raw) ? raw : Buffer.from(raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw || []);
   return transcribe({ audio, mime: (payload && payload.mime) || 'audio/webm', settings: store.getSettings() });
+});
+
+ipcMain.handle('speech:tts', async (_e, payload) => {
+  try {
+    if (typeof synthesizeSpeech !== 'function') return { ok: false, error: 'TTS غير متاح' };
+    const text = String((payload && payload.text) || '').trim();
+    if (!text) return { ok: false, error: 'النص فارغ' };
+    const lang = String((payload && payload.lang) || store.getSettings().voiceLang || 'ar-SA');
+    const res = await synthesizeSpeech({ text: text.slice(0, 200), lang });
+    return { ok: true, mime: res.mime, audio: res.audio };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
 });
 
 async function runChat(payload, sender) {
@@ -437,11 +485,35 @@ async function runChat(payload, sender) {
 
   const emit = (ev) => sendEvent(sender, ev);
 
+  const runWorkspace = workspace || settings.workspace || defaultOutputDir();
   const askApproval = (req) =>
     new Promise((resolve) => {
       if (ac.signal.aborted) return resolve(false);
+      const scope = permissions.scopeForRequest(req, runWorkspace);
+      if (scope) {
+        let hit = null;
+        try {
+          hit = permissions.matchRules(store.getSettings().approvalRules, scope);
+        } catch {
+          hit = null;
+        }
+        if (hit === 'deny') {
+          emit({ type: 'notice', sessionId, notice: 'تم رفض هذا الطلب تلقائياً حسب صلاحياتك المحفوظة.' });
+          return resolve(false);
+        }
+        if (hit === 'allow') return resolve(true);
+        const grants = sessionGrants.get(sessionId);
+        if (grants && grants.has(permissions.ruleKey(scope))) return resolve(true);
+      }
       const approvalId = crypto.randomUUID();
-      pendingApprovals.set(approvalId, { resolve, sessionId, sender });
+      pendingApprovals.set(approvalId, {
+        resolve,
+        sessionId,
+        sender,
+        scope,
+        workspace: runWorkspace,
+        label: permissions.requestLabel(req, scope),
+      });
       emit({ type: 'approval-request', sessionId, approval: { id: approvalId, ...req } });
     });
 
@@ -525,7 +597,7 @@ if (!gotLock) {
       store,
       startRun: (payload) => runChat(payload, null),
       stopRun: (sessionId) => stopSession(sessionId),
-      resolveApproval: (approvalId, approved) => resolveApprovalById(approvalId, approved),
+      resolveApproval: (approvalId, decision) => resolveApprovalById(approvalId, decision),
       isRunning: (sessionId) => activeRuns.has(sessionId),
       onSessionsChange: () => {
         try {
