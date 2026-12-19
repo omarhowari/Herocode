@@ -1066,6 +1066,7 @@
     clearTimeout(saveTimer);
     clearTimeout(liveSaveTimer);
     const snap = { ...state.current, messages: liveSnapshotMessages(), updatedAt: Date.now() };
+    if (!snap.messages.length) return;
     try {
       if (typeof api.saveSessionSync === 'function') api.saveSessionSync(snap);
       else api.saveSession(snap).catch(() => {});
@@ -1088,7 +1089,11 @@
 
   async function newSession() {
     if (state.running) {
-      toast('أوقف الطلب الجاري أولاً قبل إنشاء جلسة جديدة', 'warn');
+      toast('أوقف الطلب الجاري أولاً قبل إنشاء محادثة جديدة', 'warn');
+      return;
+    }
+    if (state.current && Array.isArray(state.current.messages) && state.current.messages.length === 0) {
+      if (els.input) els.input.focus();
       return;
     }
     const s = makeBlankSession();
@@ -1097,14 +1102,8 @@
     state.banner = null;
     state.openTools.clear();
     state.attachments = [];
-    state.settings.lastSessionId = s.id;
-    api.setSettings({ lastSessionId: s.id }).catch(() => {});
-    try {
-      await api.saveSession(s);
-    } catch {
-      /* تجاهل */
-    }
-    await refreshSessions();
+    state.settings.lastSessionId = null;
+    api.setSettings({ lastSessionId: null }).catch(() => {});
     renderAll();
     if (els.input) els.input.focus();
   }
@@ -1147,8 +1146,12 @@
       }
       const s = makeBlankSession();
       state.current = s;
-      await api.saveSession(s).catch(() => {});
-      await refreshSessions();
+      state.live = null;
+      state.banner = null;
+      state.openTools.clear();
+      state.attachments = [];
+      state.settings.lastSessionId = null;
+      api.setSettings({ lastSessionId: null }).catch(() => {});
     }
     renderAll();
   }
@@ -1230,9 +1233,7 @@
     const atts = state.attachments.slice();
     if (!text && !atts.length) return;
     if (!state.current) {
-      const s = makeBlankSession();
-      state.current = s;
-      api.saveSession(s).catch(() => {});
+      state.current = makeBlankSession();
     }
     let model = getActiveModel();
     if (!model) {
@@ -1299,6 +1300,10 @@
     };
     renderAll();
     scrollToBottom(true);
+    if (state.settings.lastSessionId !== session.id) {
+      state.settings.lastSessionId = session.id;
+      api.setSettings({ lastSessionId: session.id }).catch(() => {});
+    }
     api.saveSession(session).then(refreshSessions).catch(() => {});
 
     const baseHistory = session.messages.slice();
@@ -2975,8 +2980,7 @@
     bindEvents();
     renderAll();
 
-    await loadCatalog(false);
-
+    // استعادة المحادثات فوراً دون انتظار كتالوج النماذج (قد يتأخر بسبب الشبكة)
     await refreshSessions();
     let resumed = null;
     if (state.settings.lastSessionId) {
@@ -2986,17 +2990,17 @@
         resumed = null;
       }
     }
-    if (resumed) {
+    if (resumed && Array.isArray(resumed.messages) && resumed.messages.length) {
       state.current = resumed;
     } else {
       const s = makeBlankSession();
       state.current = s;
-      api.saveSession(s).catch(() => {});
-      api.setSettings({ lastSessionId: s.id }).catch(() => {});
-      await refreshSessions();
+      state.settings.lastSessionId = null;
+      api.setSettings({ lastSessionId: null }).catch(() => {});
     }
     renderAll();
     els.input.focus();
+    loadCatalog(false);
   }
 
   window.addEventListener('beforeunload', flushCurrentSession);

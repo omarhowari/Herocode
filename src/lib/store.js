@@ -210,6 +210,8 @@ function listSessions(email) {
     if (!file.endsWith('.json')) continue;
     try {
       const s = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+      const msgCount = Array.isArray(s.messages) ? s.messages.length : 0;
+      if (!msgCount) continue;
       items.push({
         id: s.id,
         title: s.title || 'جلسة جديدة',
@@ -217,7 +219,7 @@ function listSessions(email) {
         updatedAt: s.updatedAt || 0,
         model: s.model || null,
         workspace: s.workspace || null,
-        count: Array.isArray(s.messages) ? s.messages.length : 0,
+        count: msgCount,
       });
     } catch {
       /* تجاهل الملفات التالفة */
