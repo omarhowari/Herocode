@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { writeWorkbook, readWorkbook, normalizeSheets } = require('./xlsx');
+const { isDocx, extractDocxText } = require('./docx');
 
 const IGNORE_DIRS = new Set([
   'node_modules',
@@ -63,7 +64,7 @@ const TOOL_DEFS = [
     function: {
       name: 'read_file',
       description:
-        'Read a text file. Output lines are prefixed with line numbers like "00012| ". Accepts paths relative to the workspace or any absolute path the user gave. Use offset and limit for large files.',
+        'Read a text file or a Word document (.docx). Word files are extracted to text/markdown tables automatically. Output lines are prefixed with line numbers like "00012| ". Accepts paths relative to the workspace or any absolute path the user gave. Use offset and limit for large files.',
       parameters: {
         type: 'object',
         properties: {
@@ -309,8 +310,9 @@ async function readFile(workspace, args) {
   const target = resolvePath(workspace, args.path);
   const st = await fsp.stat(target);
   if (st.isDirectory()) throw new Error('المسار مجلد وليس ملفاً. استخدم list_files لعرض المحتويات.');
-  if (st.size > MAX_READ_BYTES) throw new Error('الملف كبير جداً (أكثر من 2MB). استخدم grep_search أو run_command.');
-  const text = await fsp.readFile(target, 'utf8');
+  const docx = isDocx(target);
+  if (st.size > (docx ? 25 * 1024 * 1024 : MAX_READ_BYTES)) throw new Error('الملف كبير جداً. استخدم grep_search أو run_command.');
+  const text = docx ? extractDocxText(await fsp.readFile(target)) : await fsp.readFile(target, 'utf8');
   const lines = text.split(/\r?\n/);
   const offset = Math.max(1, parseInt(args.offset, 10) || 1);
   const limit = Math.min(500, Math.max(1, parseInt(args.limit, 10) || 300));

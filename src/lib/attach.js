@@ -1,6 +1,7 @@
 /* قراءة المرفقات (ملفات نصية/برمجية وصور) لتضمينها في رسالة المستخدم */
 const fs = require('fs');
 const path = require('path');
+const { isDocx, extractDocxText } = require('./docx');
 
 const MAX_FILES = 10;
 const MAX_TEXT_BYTES = 60 * 1024;
@@ -104,8 +105,23 @@ function readAttachments(files, workspace) {
       out.push({ ...base, kind: 'image', mime, dataUrl: `data:${mime};base64,${buf.toString('base64')}` });
       continue;
     }
+    if (isDocx(file)) {
+      let docText;
+      try {
+        docText = extractDocxText(buf);
+      } catch (err) {
+        out.push(describeError(file, 'تعذّرت قراءة ملف Word: ' + (err && err.message ? err.message : 'خطأ')));
+        continue;
+      }
+      const room = Math.max(0, MAX_TOTAL_TEXT - textUsed);
+      const truncated = docText.length > MAX_TEXT_BYTES || docText.length > room;
+      const text = docText.slice(0, Math.min(MAX_TEXT_BYTES, room));
+      textUsed += text.length;
+      out.push({ ...base, kind: 'text', text, truncated, note: truncated ? 'اقتُطع بسبب حجم المرفقات' : undefined });
+      continue;
+    }
     if (!looksTextic(file, buf)) {
-      out.push(describeError(file, 'ملف ثنائي غير مدعوم — أرفق نصوصاً أو صوراً'));
+      out.push(describeError(file, 'ملف ثنائي غير مدعوم — أرفق نصوصاً أو صوراً أو ملفات Word (.docx)'));
       continue;
     }
     const take = Math.min(buf.length, Math.max(0, MAX_TEXT_BYTES - 0), MAX_TEXT_BYTES);
