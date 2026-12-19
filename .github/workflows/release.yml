@@ -1,0 +1,77 @@
+name: Auto Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Decide version
+        id: ver
+        run: node scripts/ci-version.js
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit version bump
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json android/AndroidManifest.xml
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "chore(release): v${{ steps.ver.outputs.version }} [skip ci]"
+            git push origin HEAD:main
+          } else {
+            Write-Output "no version bump needed"
+          }
+
+      - name: Download cloudflared
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "bin/cloudflared.exe"
+
+      - name: Package app
+        run: node scripts/package.js
+
+      - name: Write release notes
+        run: node scripts/ci-notes.js
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+
+      - name: Prepare update feed
+        run: node scripts/release.js --github "${{ github.repository }}" --skip-build --notes-file .release-notes.md
+
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Build installer
+        run: node scripts/installer.js --skip-build
+
+      - name: Publish GitHub Release
+        run: node scripts/publish-github.js --notes-file .release-notes.md release/update.json "release/HeroCode-v${{ steps.ver.outputs.version }}-win-x64.zip" "release/HeroCode-Setup-v${{ steps.ver.outputs.version }}-x64.exe"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
