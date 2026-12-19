@@ -90,6 +90,7 @@
               <button id="btn-composer-model" class="chip-btn" type="button" title="تغيير النموذج"></button>
               <span class="composer-hint">Enter للإرسال · Shift+Enter لسطر جديد · Ctrl+M للصوت</span>
               <button id="btn-attach" class="mic-btn" type="button" title="إرفاق ملفات أو صور (أو اسحبها إلى هنا)"></button>
+              <button id="btn-call" class="mic-btn call-btn" type="button" title="مكالمة صوتية مع هيرو"></button>
               <button id="btn-mic" class="mic-btn" type="button" title="تحدث بالصوت (Ctrl+M)"></button>
               <button id="btn-send" class="send-btn" type="button" title="إرسال"></button>
             </div>
@@ -122,6 +123,59 @@
         <div id="auth-error" class="auth-error" hidden></div>
         <div class="auth-foot">يُستخدم بريدك فقط لإنشاء حسابك وتفعيل الدخول — تبقى ملفاتك ومفاتيحك على جهازك.</div>
       </div>
+    </div>
+
+    <div id="call-screen" class="call-screen" hidden>
+      <div class="call-glow" aria-hidden="true"></div>
+      <header class="call-head">
+        <div class="call-brand">
+          <svg class="logo-mark call-logo-mini" viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="29" height="29" rx="7" fill="#002623" stroke="#b9a779" stroke-opacity=".55" stroke-width="1" />
+            <path d="M11.6 9.4 L6.4 16 L11.6 22.6 M20.4 9.4 L25.6 16 L20.4 22.6" fill="none" stroke="#b9a779" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            <polygon points="16,12.6 16.88,14.79 19.23,14.95 17.43,16.46 18,18.75 16,17.5 14,18.75 14.57,16.46 12.77,14.95 15.12,14.79" fill="#ce1126" />
+          </svg>
+          <div>
+            <div class="call-brand-name">hero code</div>
+            <div class="call-brand-sub">مكالمة صوتية مباشرة</div>
+          </div>
+        </div>
+        <div class="call-duration" id="call-duration">00:00</div>
+      </header>
+
+      <main class="call-stage">
+        <div class="call-orb-wrap" id="call-orb-wrap" role="button" tabindex="0" title="اضغط لإرسال كلامك أو مقاطعة هيرو">
+          <span class="call-ring ring-a" aria-hidden="true"></span>
+          <span class="call-ring ring-b" aria-hidden="true"></span>
+          <span class="call-ring ring-c" aria-hidden="true"></span>
+          <div class="call-orb" id="call-orb" aria-hidden="true">
+            <svg viewBox="0 0 32 32">
+              <path d="M11.6 9.4 L6.4 16 L11.6 22.6 M20.4 9.4 L25.6 16 L20.4 22.6" fill="none" stroke="#f7f4f0" stroke-opacity=".92" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+              <polygon points="16,12.6 16.88,14.79 19.23,14.95 17.43,16.46 18,18.75 16,17.5 14,18.75 14.57,16.46 12.77,14.95 15.12,14.79" fill="#f2d9a0" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="call-phase" id="call-phase">جارٍ تجهيز الميكروفون…</div>
+
+        <div class="call-captions" id="call-captions">
+          <div class="call-caption heard" id="call-heard" hidden>
+            <span class="call-who">أنت</span>
+            <span class="call-cap-text" id="call-heard-text"></span>
+          </div>
+          <div class="call-caption reply" id="call-reply" hidden>
+            <span class="call-who">هيرو</span>
+            <span class="call-cap-text" id="call-reply-text"></span>
+          </div>
+        </div>
+      </main>
+
+      <footer class="call-foot">
+        <div class="call-hint" id="call-hint"></div>
+        <div class="call-controls">
+          <button class="call-ctl" id="btn-call-mute" type="button" title="كتم الميكروفون"></button>
+          <button class="call-ctl end" id="btn-call-end" type="button" title="إنهاء المكالمة"></button>
+        </div>
+      </footer>
     </div>
 
     <div id="modal-root"></div>

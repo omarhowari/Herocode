@@ -31,6 +31,39 @@
     authUsersLoading: false,
     authUsersError: '',
     voice: { rec: null, stream: null, chunks: [], startedAt: 0, timer: 0, busy: false, mime: 'audio/webm', cancel: false },
+    call: {
+      active: false,
+      phase: 'idle',
+      muted: false,
+      run: 0,
+      stream: null,
+      audioCtx: null,
+      analyser: null,
+      audioBuf: null,
+      sourceNode: null,
+      mime: '',
+      rec: null,
+      chunks: [],
+      recStopping: false,
+      cancelled: false,
+      recStartedAt: 0,
+      vadTimer: 0,
+      recMaxTimer: 0,
+      resumeTimer: 0,
+      retryTimer: 0,
+      durTimer: 0,
+      heardSpeech: false,
+      speechHold: 0,
+      silenceSince: 0,
+      noiseFloor: 0.008,
+      level: 0,
+      startedAt: 0,
+      transcript: '',
+      reply: '',
+      error: '',
+      speechFinish: null,
+      speakSkip: false,
+    },
   };
 
   const els = {};
@@ -62,6 +95,13 @@
   const UPDATE_ICON =
     '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3.5v8.3l3.1-3.1 1.4 1.4-5.1 5.1a1 1 0 0 1-1.4 0L4.9 10.1l1.4-1.4L9.4 11.8V3.5z"/><path fill="currentColor" d="M4.5 17.5h15V20h-15z"/></svg>';
   const SPIN_ICON = '<span class="upd-spin">⟳</span>';
+
+  const CALL_ICON =
+    '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24c1.12.37 2.33.57 3.57.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2z"/></svg>';
+  const MIC_OFF_ICON =
+    '<svg viewBox="0 0 24 24" width="25" height="25" aria-hidden="true"><path fill="currentColor" d="M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5a3 3 0 0 0-5.68-1.33L14.98 11.17zM4.27 3 3 4.27l6.01 6.01V11a3 3 0 0 0 3 3c.23 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52a5.98 5.98 0 0 1-6-6H4.3A7 7 0 0 0 11 17.93V21h2v-3.07c.91-.11 1.77-.38 2.56-.78L19.73 21 21 19.73 4.27 3z"/></svg>';
+  const HANGUP_ICON =
+    '<svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path fill="currentColor" d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/></svg>';
 
   const TOOL_LABELS = {
     list_files: { label: 'عرض الملفات', ic: '☰' },
@@ -793,6 +833,10 @@
   }
 
   async function toggleVoice() {
+    if (state.call.active) {
+      toggleCallMute();
+      return;
+    }
     const v = state.voice;
     if (v.busy) return;
     if (v.rec) {
@@ -929,7 +973,7 @@
     }
   }
 
-  function speakableText(md) {
+  function speakableText(md, maxLen = 1200) {
     return String(md || '')
       .replace(/```[\s\S]*?```/g, ' (مقطع برمجي) ')
       .replace(/`([^`]+)`/g, '$1')
@@ -938,7 +982,7 @@
       .replace(/[#>*_~|`]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 1200);
+      .slice(0, maxLen);
   }
 
   function speakText(text, onEnd) {
@@ -970,6 +1014,674 @@
   function speakReply(text) {
     if (state.settings.speakReplies !== true) return;
     speakText(text);
+  }
+
+  /* ================================ المكالمة الصوتية ================================ */
+
+  const CALL_PHASE_LABELS = {
+    idle: '',
+    connecting: 'جارٍ تجهيز الميكروفون…',
+    listening: 'أنا أسمعك… تكلّم',
+    transcribing: 'جارٍ فهم كلامك…',
+    thinking: 'هيرو يفكّر…',
+    speaking: 'هيرو يتحدّث…',
+    paused: 'الميكروفون مكتوم',
+    error: 'حدث خطأ',
+  };
+  const CALL_PHASE_HINTS = {
+    connecting: 'اسمح للميكروفون ثم ابدأ الكلام',
+    listening: 'تحدّث بحرية ثم توقف لحظة — أو اضغط الدائرة لإرسال كلامك',
+    transcribing: 'لحظة واحدة…',
+    thinking: 'لحظة واحدة…',
+    speaking: 'اضغط الدائرة لمقاطعة هيرو والبدء بالكلام',
+    paused: 'اضغط زر الميكروفون للاستئناف',
+    error: 'سيُعاد الاستماع تلقائياً…',
+  };
+
+  function fmtCallClock(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function renderCall() {
+    const c = state.call;
+    if (!els.callScreen) return;
+    els.callScreen.hidden = !c.active;
+    if (!c.active) {
+      document.body.classList.remove('in-call');
+      return;
+    }
+    document.body.classList.add('in-call');
+    els.callScreen.dataset.phase = c.phase;
+    els.callScreen.style.setProperty('--call-level', c.level.toFixed(3));
+    if (els.callPhase) {
+      const base = CALL_PHASE_LABELS[c.phase] || '';
+      if (c.phase === 'listening' && c.heardSpeech) {
+        els.callPhase.textContent = 'أسمعك… أكمل أو توقّف لحظة';
+      } else if (c.phase === 'error' && c.error) {
+        els.callPhase.textContent = c.error;
+      } else {
+        els.callPhase.textContent = base;
+      }
+    }
+    if (els.callHint) {
+      if (c.phase === 'listening' && c.heardSpeech) {
+        els.callHint.textContent = 'أكمل كلامك ثم توقّف — أو اضغط الدائرة للإرسال الآن';
+      } else {
+        els.callHint.textContent = CALL_PHASE_HINTS[c.phase] || '';
+      }
+    }
+    if (els.callHeard) {
+      const hasHeard = Boolean(c.transcript);
+      els.callHeard.hidden = !hasHeard;
+      if (hasHeard && els.callHeardText) els.callHeardText.textContent = c.transcript;
+    }
+    if (els.callReply) {
+      const hasReply = Boolean(c.reply);
+      els.callReply.hidden = !hasReply;
+      if (hasReply && els.callReplyText) els.callReplyText.textContent = c.reply;
+    }
+    if (els.callDuration) els.callDuration.textContent = fmtCallClock(Date.now() - c.startedAt);
+    if (els.btnCallMute) {
+      els.btnCallMute.classList.toggle('muted', c.muted);
+      els.btnCallMute.title = c.muted ? 'تشغيل الميكروفون' : 'كتم الميكروفون';
+      els.btnCallMute.innerHTML = c.muted ? MIC_OFF_ICON : MIC_ICON;
+    }
+    if (els.btnCallEnd) els.btnCallEnd.innerHTML = HANGUP_ICON;
+    if (els.callOrbWrap) {
+      els.callOrbWrap.classList.toggle('interactive', c.phase === 'listening' || c.phase === 'speaking');
+    }
+  }
+
+  function setCallPhase(phase) {
+    state.call.phase = phase;
+    renderCall();
+  }
+
+  function callErrorMessage(err) {
+    if (err && /Permission|NotAllowed|denied/i.test(String(err.name || err.message || ''))) {
+      return 'تعذّر الوصول إلى الميكروفون — اسمح للميكروفون من إعدادات الجهاز';
+    }
+    return cleanErr(err);
+  }
+
+  function stopCallTimers() {
+    const c = state.call;
+    clearInterval(c.vadTimer);
+    clearTimeout(c.recMaxTimer);
+    clearTimeout(c.resumeTimer);
+    clearTimeout(c.retryTimer);
+    clearInterval(c.durTimer);
+    c.vadTimer = 0;
+    c.recMaxTimer = 0;
+    c.resumeTimer = 0;
+    c.retryTimer = 0;
+    c.durTimer = 0;
+  }
+
+  async function startCall() {
+    const c = state.call;
+    if (c.active) return;
+    if (state.running) {
+      toast('انتظر انتهاء الرد الحالي أو أوقفه أولاً قبل بدء المكالمة', 'warn');
+      return;
+    }
+    if (state.voice.busy) {
+      toast('انتظر انتهاء تفريغ التسجيل الحالي', 'warn');
+      return;
+    }
+    if (!getActiveModel()) {
+      for (let i = 0; i < 40 && state.catalogBusy; i++) await new Promise((r) => setTimeout(r, 150));
+      if (!state.catalog) await loadCatalog(false);
+      if (!getActiveModel()) {
+        toast('اختر نموذجاً أولاً لبدء المكالمة', 'warn');
+        openModelsModal();
+        return;
+      }
+    }
+    if (state.modal) closeModal();
+    if (state.voice.rec) stopRecording(true);
+    stopSpeaking();
+
+    stopCallTimers();
+    const token = c.run + 1;
+    Object.assign(c, {
+      active: true,
+      phase: 'connecting',
+      muted: false,
+      run: token,
+      stream: null,
+      audioCtx: null,
+      analyser: null,
+      audioBuf: null,
+      sourceNode: null,
+      mime: '',
+      rec: null,
+      chunks: [],
+      recStopping: false,
+      cancelled: false,
+      recStartedAt: 0,
+      heardSpeech: false,
+      speechHold: 0,
+      silenceSince: 0,
+      noiseFloor: 0.008,
+      level: 0,
+      startedAt: Date.now(),
+      transcript: '',
+      reply: '',
+      error: '',
+      speechFinish: null,
+      speakSkip: false,
+    });
+    renderCall();
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      c.phase = 'error';
+      c.error = 'الميكروفون غير متاح على هذا الجهاز';
+      renderCall();
+      c.retryTimer = setTimeout(() => {
+        if (c.active && c.run === token) endCall();
+      }, 2400);
+      return;
+    }
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (err) {
+      if (!c.active || c.run !== token) return;
+      c.phase = 'error';
+      c.error = callErrorMessage(err);
+      renderCall();
+      c.retryTimer = setTimeout(() => {
+        if (c.active && c.run === token) endCall();
+      }, 2800);
+      return;
+    }
+    if (!c.active || c.run !== token) {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          /* تجاهل */
+        }
+      });
+      return;
+    }
+    c.stream = stream;
+
+    const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+    c.mime = candidates.find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        c.audioCtx = new AC();
+        c.analyser = c.audioCtx.createAnalyser();
+        c.analyser.fftSize = 1024;
+        c.analyser.smoothingTimeConstant = 0.25;
+        c.audioBuf = new Float32Array(c.analyser.fftSize);
+        c.sourceNode = c.audioCtx.createMediaStreamSource(stream);
+        c.sourceNode.connect(c.analyser);
+        if (c.audioCtx.state === 'suspended') c.audioCtx.resume().catch(() => {});
+      }
+    } catch {
+      c.audioCtx = null;
+      c.analyser = null;
+    }
+
+    c.durTimer = setInterval(() => {
+      if (c.active && els.callDuration) els.callDuration.textContent = fmtCallClock(Date.now() - c.startedAt);
+    }, 500);
+    startCallListening(token);
+  }
+
+  function endCall() {
+    const c = state.call;
+    if (!c.active) return;
+    c.active = false;
+    c.run += 1;
+    c.speakSkip = true;
+    stopCallTimers();
+    if (c.speechFinish) {
+      const finish = c.speechFinish;
+      c.speechFinish = null;
+      try {
+        finish();
+      } catch {
+        /* تجاهل */
+      }
+    }
+    stopSpeaking();
+    if (state.running && state.current) {
+      api.stopChat(state.current.id).catch(() => {});
+    }
+    const rec = c.rec;
+    c.rec = null;
+    c.recStopping = false;
+    c.cancelled = true;
+    if (rec) {
+      try {
+        rec.stop();
+      } catch {
+        /* تجاهل */
+      }
+    }
+    c.chunks = [];
+    const stream = c.stream;
+    c.stream = null;
+    if (stream) {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          /* تجاهل */
+        }
+      });
+    }
+    if (c.sourceNode) {
+      try {
+        c.sourceNode.disconnect();
+      } catch {
+        /* تجاهل */
+      }
+      c.sourceNode = null;
+    }
+    c.analyser = null;
+    c.audioBuf = null;
+    const actx = c.audioCtx;
+    c.audioCtx = null;
+    if (actx) {
+      try {
+        actx.close();
+      } catch {
+        /* تجاهل */
+      }
+    }
+    c.phase = 'idle';
+    c.muted = false;
+    c.level = 0;
+    c.heardSpeech = false;
+    c.transcript = '';
+    c.reply = '';
+    c.error = '';
+    if (els.callScreen) {
+      els.callScreen.hidden = true;
+      els.callScreen.style.removeProperty('--call-level');
+    }
+    document.body.classList.remove('in-call');
+  }
+
+  function toggleCallMute() {
+    const c = state.call;
+    if (!c.active) return;
+    c.muted = !c.muted;
+    if (c.muted) {
+      clearTimeout(c.resumeTimer);
+      clearTimeout(c.retryTimer);
+      if (c.rec) stopCallRecording(true);
+      if (c.phase === 'listening' || c.phase === 'error') c.phase = 'paused';
+      renderCall();
+      return;
+    }
+    if (c.phase === 'paused') {
+      c.error = '';
+      c.phase = 'listening';
+      renderCall();
+      startCallListening(c.run);
+    } else {
+      renderCall();
+    }
+  }
+
+  function startCallListening(token) {
+    const c = state.call;
+    if (!c.active || c.run !== token) return;
+    if (c.muted) {
+      c.phase = 'paused';
+      renderCall();
+      return;
+    }
+    if (!c.stream || c.rec || c.recStopping) return;
+    if (!window.MediaRecorder) {
+      c.phase = 'error';
+      c.error = 'تسجيل الصوت غير مدعوم على هذا الجهاز';
+      renderCall();
+      return;
+    }
+    let rec;
+    try {
+      rec = new MediaRecorder(c.stream, c.mime ? { mimeType: c.mime } : undefined);
+    } catch (err) {
+      c.phase = 'error';
+      c.error = 'تعذّر بدء التسجيل: ' + cleanErr(err);
+      renderCall();
+      return;
+    }
+    c.rec = rec;
+    c.recStopping = false;
+    c.cancelled = false;
+    c.chunks = [];
+    c.heardSpeech = false;
+    c.speechHold = 0;
+    c.silenceSince = 0;
+    c.recStartedAt = Date.now();
+    rec.ondataavailable = (e) => {
+      if (c.rec === rec && e.data && e.data.size) c.chunks.push(e.data);
+    };
+    rec.onstop = () => onCallRecStop(token, rec);
+    try {
+      rec.start(200);
+    } catch (err) {
+      c.rec = null;
+      c.phase = 'error';
+      c.error = 'تعذّر بدء التسجيل: ' + cleanErr(err);
+      renderCall();
+      return;
+    }
+    c.phase = 'listening';
+    c.error = '';
+    renderCall();
+    c.vadTimer = setInterval(() => callVadTick(token, rec), 70);
+    c.recMaxTimer = setTimeout(() => {
+      if (!c.active || c.run !== token || c.rec !== rec) return;
+      stopCallRecording(!c.heardSpeech);
+    }, 30000);
+  }
+
+  function stopCallRecording(cancel) {
+    const c = state.call;
+    if (!c.rec || c.recStopping) return;
+    c.cancelled = Boolean(cancel);
+    c.recStopping = true;
+    clearInterval(c.vadTimer);
+    clearTimeout(c.recMaxTimer);
+    c.vadTimer = 0;
+    c.recMaxTimer = 0;
+    try {
+      c.rec.stop();
+    } catch {
+      c.rec = null;
+      c.recStopping = false;
+    }
+  }
+
+  function callVadTick(token, rec) {
+    const c = state.call;
+    if (!c.active || c.run !== token || c.rec !== rec || !c.analyser) return;
+    const now = Date.now();
+    let rms = 0;
+    try {
+      if (!c.audioBuf || c.audioBuf.length !== c.analyser.fftSize) c.audioBuf = new Float32Array(c.analyser.fftSize);
+      c.analyser.getFloatTimeDomainData(c.audioBuf);
+      let sum = 0;
+      for (let i = 0; i < c.audioBuf.length; i++) {
+        const v = c.audioBuf[i];
+        sum += v * v;
+      }
+      rms = Math.sqrt(sum / c.audioBuf.length);
+    } catch {
+      return;
+    }
+    const target = Math.min(1, rms * 7);
+    c.level = c.level * 0.55 + target * 0.45;
+    if (els.callScreen) els.callScreen.style.setProperty('--call-level', c.level.toFixed(3));
+    const threshold = Math.max(0.02, c.noiseFloor * 3.2);
+    if (!c.heardSpeech) {
+      if (rms >= threshold) {
+        if (!c.speechHold) c.speechHold = now;
+        if (now - c.speechHold >= 140) {
+          c.heardSpeech = true;
+          c.silenceSince = 0;
+          c.transcript = '';
+          c.reply = '';
+          renderCall();
+        }
+      } else {
+        c.speechHold = 0;
+        c.noiseFloor = c.noiseFloor * 0.94 + rms * 0.06;
+      }
+    } else {
+      if (rms >= threshold * 0.55) c.silenceSince = 0;
+      else if (!c.silenceSince) c.silenceSince = now;
+      if (c.silenceSince && now - c.silenceSince >= 950) {
+        stopCallRecording(false);
+      }
+    }
+  }
+
+  function onCallRecStop(token, rec) {
+    const c = state.call;
+    if (c.rec !== rec) return;
+    c.rec = null;
+    c.recStopping = false;
+    clearInterval(c.vadTimer);
+    clearTimeout(c.recMaxTimer);
+    c.vadTimer = 0;
+    c.recMaxTimer = 0;
+    const chunks = c.chunks;
+    c.chunks = [];
+    const cancelled = c.cancelled;
+    const mime = rec.mimeType || c.mime || 'audio/webm';
+    if (!c.active || c.run !== token) return;
+    if (cancelled || !chunks.length) {
+      if (c.muted) {
+        c.phase = 'paused';
+        renderCall();
+        return;
+      }
+      c.resumeTimer = setTimeout(() => {
+        if (c.active && c.run === token && !c.rec && !c.recStopping && !c.muted) startCallListening(token);
+      }, 100);
+      return;
+    }
+    const blob = new Blob(chunks, { type: mime });
+    if (blob.size < 1200) {
+      if (c.phase !== 'listening') setCallPhase('listening');
+      c.resumeTimer = setTimeout(() => {
+        if (c.active && c.run === token && !c.rec && !c.recStopping && !c.muted) startCallListening(token);
+      }, 140);
+      return;
+    }
+    handleCallAudio(blob, mime, token);
+  }
+
+  async function handleCallAudio(blob, mime, token) {
+    const c = state.call;
+    c.phase = 'transcribing';
+    c.error = '';
+    c.heardSpeech = false;
+    renderCall();
+    try {
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      const res = await api.transcribe({ audio: buf, mime });
+      if (!c.active || c.run !== token) return;
+      const text = res && res.text ? String(res.text).trim() : '';
+      if (!text) {
+        c.phase = 'error';
+        c.error = 'لم أفهم الكلام — جرّب مرة أخرى';
+        renderCall();
+        c.retryTimer = setTimeout(() => {
+          if (!c.active || c.run !== token) return;
+          if (c.muted) {
+            c.phase = 'paused';
+            renderCall();
+            return;
+          }
+          c.error = '';
+          startCallListening(token);
+        }, 1500);
+        return;
+      }
+      c.transcript = text;
+      await callRunTurn(text, token);
+    } catch (err) {
+      if (!c.active || c.run !== token) return;
+      c.phase = 'error';
+      c.error = cleanErr(err);
+      renderCall();
+      c.retryTimer = setTimeout(() => {
+        if (!c.active || c.run !== token) return;
+        if (c.muted) {
+          c.phase = 'paused';
+          renderCall();
+          return;
+        }
+        c.error = '';
+        startCallListening(token);
+      }, 2400);
+    }
+  }
+
+  async function callRunTurn(text, token) {
+    const c = state.call;
+    if (!c.active || c.run !== token) return;
+    c.phase = 'thinking';
+    c.error = '';
+    c.reply = '';
+    renderCall();
+    const beforeLen = state.current && Array.isArray(state.current.messages) ? state.current.messages.length : 0;
+    await sendMessage(text);
+    if (!c.active || c.run !== token) return;
+    const messages = state.current && Array.isArray(state.current.messages) ? state.current.messages : [];
+    const added = messages.slice(beforeLen);
+    const replyMsg = [...added].reverse().find((m) => m && m.role === 'assistant' && String(m.content || '').trim());
+    const failed = state.banner && state.banner.kind === 'error';
+    if (!replyMsg || failed) {
+      c.phase = 'error';
+      c.error = (state.banner && state.banner.text) || 'تعذّر الحصول على رد — حاول مرة أخرى';
+      renderCall();
+      c.retryTimer = setTimeout(() => {
+        if (!c.active || c.run !== token) return;
+        if (c.muted) {
+          c.phase = 'paused';
+          renderCall();
+          return;
+        }
+        c.error = '';
+        startCallListening(token);
+      }, 2400);
+      return;
+    }
+    c.transcript = text;
+    c.reply = String(replyMsg.content || '');
+    c.phase = 'speaking';
+    c.speakSkip = false;
+    renderCall();
+    await speakCallReply(c.reply, token);
+    if (!c.active || c.run !== token) return;
+    if (c.muted) {
+      c.phase = 'paused';
+      renderCall();
+      return;
+    }
+    c.phase = 'listening';
+    renderCall();
+    clearTimeout(c.resumeTimer);
+    c.resumeTimer = setTimeout(() => {
+      if (c.active && c.run === token && !c.rec && !c.recStopping && !c.muted) startCallListening(token);
+    }, 320);
+  }
+
+  function splitSpeech(text, maxLen) {
+    const normalized = String(text || '').replace(/([.!?؟…؛:،])\s+/g, '$1\n');
+    const sentences = normalized.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    const out = [];
+    let cur = '';
+    for (const sentence of sentences) {
+      let rest = sentence;
+      while (rest.length > maxLen) {
+        let cut = rest.lastIndexOf(' ', maxLen);
+        if (cut < maxLen * 0.45) cut = maxLen;
+        const piece = rest.slice(0, cut).trim();
+        if (piece) out.push(piece);
+        rest = rest.slice(cut).trim();
+      }
+      if (!rest) continue;
+      if (cur && (cur + ' ' + rest).length > maxLen) {
+        out.push(cur);
+        cur = rest;
+      } else {
+        cur = cur ? cur + ' ' + rest : rest;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  async function speakCallReply(text, token) {
+    const c = state.call;
+    if (!c.active || c.run !== token) return;
+    const synth = window.speechSynthesis;
+    if (!synth || typeof SpeechSynthesisUtterance === 'undefined') {
+      toast('قراءة النصوص بصوت عالٍ غير مدعومة على هذا النظام', 'warn');
+      return;
+    }
+    const clean = speakableText(text, 2600);
+    if (!clean) return;
+    const parts = splitSpeech(clean, 210);
+    for (const part of parts) {
+      if (!c.active || c.run !== token || c.speakSkip) break;
+      await new Promise((resolve) => {
+        let guard = 0;
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(guard);
+          if (c.speechFinish === finish) c.speechFinish = null;
+          resolve();
+        };
+        try {
+          synth.cancel();
+          const u = new SpeechSynthesisUtterance(part);
+          const voice = pickVoice();
+          if (voice) u.voice = voice;
+          u.lang = state.settings.voiceLang || (voice && voice.lang) || 'ar-SA';
+          u.rate = 1.05;
+          u.pitch = 1.02;
+          u.onend = finish;
+          u.onerror = finish;
+          c.speechFinish = finish;
+          guard = setTimeout(finish, Math.max(6000, part.length * 280 + 3500));
+          synth.speak(u);
+        } catch {
+          finish();
+        }
+      });
+    }
+    c.speechFinish = null;
+  }
+
+  function interruptCallSpeech() {
+    const c = state.call;
+    if (!c.active) return;
+    c.speakSkip = true;
+    const finish = c.speechFinish;
+    c.speechFinish = null;
+    if (finish) {
+      try {
+        finish();
+      } catch {
+        /* تجاهل */
+      }
+    }
+    stopSpeaking();
+  }
+
+  function handleCallOrbClick() {
+    const c = state.call;
+    if (!c.active) return;
+    if (c.phase === 'speaking') {
+      interruptCallSpeech();
+      return;
+    }
+    if (c.phase === 'listening' && c.rec) {
+      stopCallRecording(false);
+    }
   }
 
   function renderAll() {
@@ -1227,10 +1939,11 @@
     ta.style.height = Math.min(210, ta.scrollHeight) + 'px';
   }
 
-  async function sendMessage() {
+  async function sendMessage(overrideText) {
     if (state.running) return;
-    const text = els.input.value.trim();
-    const atts = state.attachments.slice();
+    const fromCall = typeof overrideText === 'string';
+    const text = (fromCall ? overrideText : els.input.value).trim();
+    const atts = fromCall ? [] : state.attachments.slice();
     if (!text && !atts.length) return;
     if (!state.current) {
       state.current = makeBlankSession();
@@ -1262,13 +1975,15 @@
     }
 
     stopSpeaking();
-    els.input.value = '';
-    autoGrow();
+    if (!fromCall) {
+      els.input.value = '';
+      autoGrow();
+    }
     state.banner = null;
     state.openTools.clear();
 
     const { content, images, files } = buildUserMessage(text, atts);
-    clearAttachments();
+    if (!fromCall) clearAttachments();
 
     const session = state.current;
     const titleSeed = text || (files[0] && files[0].name) || 'مرفقات';
@@ -1332,7 +2047,7 @@
         }
         renderAll();
         scrollToBottom(false);
-        if (result && result.stopReason !== 'error') {
+        if (result && result.stopReason !== 'error' && !state.call.active) {
           const lastReply = [...session.messages].reverse().find((m) => m && m.role === 'assistant' && String(m.content || '').trim());
           if (lastReply) speakReply(lastReply.content);
         }
@@ -2617,6 +3332,21 @@
     }
 
     if (els.btnMic) els.btnMic.addEventListener('click', toggleVoice);
+    if (els.btnCall) {
+      els.btnCall.innerHTML = CALL_ICON;
+      els.btnCall.addEventListener('click', startCall);
+    }
+    if (els.btnCallEnd) els.btnCallEnd.addEventListener('click', endCall);
+    if (els.btnCallMute) els.btnCallMute.addEventListener('click', toggleCallMute);
+    if (els.callOrbWrap) {
+      els.callOrbWrap.addEventListener('click', handleCallOrbClick);
+      els.callOrbWrap.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handleCallOrbClick();
+        }
+      });
+    }
     if (els.btnUpdate) {
       els.btnUpdate.addEventListener('click', () => {
         if (state.updateBusy) {
@@ -2840,6 +3570,19 @@
     });
 
     document.addEventListener('keydown', (e) => {
+      if (state.call.active) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          endCall();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') {
+          e.preventDefault();
+          toggleCallMute();
+          return;
+        }
+        return;
+      }
       if (e.key === 'Escape' && state.voice.rec) {
         stopRecording(true);
         return;
@@ -2968,6 +3711,18 @@
     els.recDot = $('#rec-dot');
     els.btnRecCancel = $('#btn-rec-cancel');
     els.btnSend = $('#btn-send');
+    els.btnCall = $('#btn-call');
+    els.callScreen = $('#call-screen');
+    els.callOrbWrap = $('#call-orb-wrap');
+    els.callPhase = $('#call-phase');
+    els.callHeard = $('#call-heard');
+    els.callHeardText = $('#call-heard-text');
+    els.callReply = $('#call-reply');
+    els.callReplyText = $('#call-reply-text');
+    els.callDuration = $('#call-duration');
+    els.callHint = $('#call-hint');
+    els.btnCallMute = $('#btn-call-mute');
+    els.btnCallEnd = $('#btn-call-end');
     els.tbVersion = $('#tb-version');
     els.tbTitle = $('#tb-title');
 

@@ -2715,3 +2715,411 @@ button:disabled {
   line-height: 1.7;
   color: var(--text-dim);
 }
+
+/* ============================ وضع المكالمة الصوتية ============================ */
+
+.call-btn {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 55%, var(--border-strong));
+}
+.call-btn:hover {
+  background: var(--blue-bg);
+  color: var(--blue);
+  border-color: var(--blue);
+}
+
+.call-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  direction: rtl;
+  color: #eef6f2;
+  background: radial-gradient(circle at 50% 34%, #0f3b35 0%, #05201c 47%, #02110f 100%);
+  --call-level: 0;
+}
+.call-screen[hidden] {
+  display: none;
+}
+.call-glow {
+  position: absolute;
+  inset: -20%;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 50% 40%, rgba(82, 181, 171, 0.2), transparent 40%),
+    radial-gradient(circle at 22% 82%, rgba(185, 167, 121, 0.13), transparent 35%),
+    radial-gradient(circle at 80% 16%, rgba(206, 17, 38, 0.09), transparent 33%);
+}
+.call-head {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 22px 30px 8px;
+}
+.call-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+.call-logo-mini {
+  width: 36px;
+  height: 36px;
+  flex: none;
+}
+.call-brand-name {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.3px;
+  color: #f7f4f0;
+}
+.call-brand-sub {
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: rgba(233, 239, 233, 0.58);
+}
+.call-duration {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.06);
+  font-family: var(--mono);
+  font-size: 13px;
+  letter-spacing: 1px;
+  color: rgba(247, 244, 240, 0.88);
+}
+.call-stage {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 24px 0;
+  gap: 16px;
+}
+.call-orb-wrap {
+  position: relative;
+  width: 270px;
+  height: 270px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  outline: none;
+  transform: scale(calc(1 + var(--call-level) * 0.09));
+  transition: transform 0.14s linear;
+}
+.call-orb-wrap.interactive {
+  cursor: pointer;
+}
+.call-orb-wrap:focus-visible {
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(185, 167, 121, 0.65);
+}
+.call-ring {
+  position: absolute;
+  inset: 16px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(82, 181, 171, 0.5);
+  opacity: 0;
+  pointer-events: none;
+}
+.call-ring.ring-b {
+  inset: 4px;
+  border-color: rgba(185, 167, 121, 0.42);
+}
+.call-ring.ring-c {
+  inset: -10px;
+  border-color: rgba(82, 181, 171, 0.24);
+}
+.call-screen[data-phase="listening"] .call-ring,
+.call-screen[data-phase="speaking"] .call-ring,
+.call-screen[data-phase="thinking"] .call-ring,
+.call-screen[data-phase="transcribing"] .call-ring {
+  animation: call-ring 2.5s ease-out infinite;
+}
+.call-screen[data-phase="listening"] .ring-b,
+.call-screen[data-phase="speaking"] .ring-b {
+  animation-delay: 0.6s;
+}
+.call-screen[data-phase="listening"] .ring-c,
+.call-screen[data-phase="speaking"] .ring-c {
+  animation-delay: 1.2s;
+}
+.call-screen[data-phase="thinking"] .call-ring,
+.call-screen[data-phase="transcribing"] .call-ring {
+  animation-duration: 1.35s;
+}
+.call-screen[data-phase="thinking"] .ring-b,
+.call-screen[data-phase="transcribing"] .ring-b {
+  animation-delay: 0.35s;
+}
+.call-screen[data-phase="thinking"] .ring-c,
+.call-screen[data-phase="transcribing"] .ring-c {
+  animation-delay: 0.7s;
+}
+.call-orb {
+  position: relative;
+  z-index: 2;
+  width: 158px;
+  height: 158px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(203, 189, 155, 0.5);
+  background: radial-gradient(circle at 34% 28%, #63d4c8 0%, #126e70 46%, #063430 82%);
+  box-shadow:
+    0 0 calc(36px + var(--call-level) * 75px) rgba(82, 181, 171, 0.38),
+    inset 0 0 34px rgba(255, 255, 255, 0.12);
+  transition: background 0.45s, box-shadow 0.16s linear, filter 0.3s;
+}
+.call-orb svg {
+  width: 66px;
+  height: 66px;
+  opacity: 0.95;
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.28));
+}
+.call-screen[data-phase="speaking"] .call-orb {
+  background: radial-gradient(circle at 34% 28%, #f2dfb2 0%, #b9a779 43%, #63522d 84%);
+  border-color: rgba(247, 244, 240, 0.55);
+  box-shadow:
+    0 0 calc(42px + var(--call-level) * 70px) rgba(203, 189, 155, 0.42),
+    inset 0 0 34px rgba(255, 255, 255, 0.15);
+  animation: call-orb-speak 1.15s ease-in-out infinite;
+}
+.call-screen[data-phase="speaking"] .call-ring {
+  border-color: rgba(203, 189, 155, 0.5);
+}
+.call-screen[data-phase="thinking"] .call-orb,
+.call-screen[data-phase="transcribing"] .call-orb {
+  background: radial-gradient(circle at 34% 28%, #74cfc5 0%, #0e5355 48%, #052524 84%);
+  animation: call-orb-think 1.7s ease-in-out infinite;
+}
+.call-screen[data-phase="connecting"] .call-orb {
+  filter: saturate(0.65) brightness(0.88);
+  animation: call-orb-think 2.2s ease-in-out infinite;
+}
+.call-screen[data-phase="paused"] .call-orb {
+  filter: grayscale(0.55) brightness(0.72);
+  box-shadow: 0 0 26px rgba(0, 0, 0, 0.35);
+}
+.call-screen[data-phase="error"] .call-orb {
+  background: radial-gradient(circle at 34% 28%, #fc9da3 0%, #a32a35 44%, #3b0d13 84%);
+  border-color: rgba(239, 96, 104, 0.65);
+}
+@keyframes call-ring {
+  0% {
+    transform: scale(0.76);
+    opacity: 0.6;
+  }
+  70% {
+    transform: scale(1.08);
+    opacity: 0.18;
+  }
+  100% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+}
+@keyframes call-orb-speak {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.055);
+  }
+}
+@keyframes call-orb-think {
+  0%,
+  100% {
+    box-shadow: 0 0 34px rgba(82, 181, 171, 0.3), inset 0 0 34px rgba(255, 255, 255, 0.1);
+  }
+  50% {
+    box-shadow: 0 0 58px rgba(82, 181, 171, 0.55), inset 0 0 40px rgba(255, 255, 255, 0.16);
+  }
+}
+.call-phase {
+  min-height: 30px;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
+  color: #f5f8f6;
+  text-align: center;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
+}
+.call-screen[data-phase="error"] .call-phase {
+  color: #ffb9bd;
+  font-size: 16px;
+}
+.call-screen[data-phase="paused"] .call-phase {
+  color: rgba(245, 248, 246, 0.72);
+}
+.call-captions {
+  width: min(760px, 100%);
+  max-height: 28vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 2px 4px 4px;
+  scrollbar-width: thin;
+}
+.call-caption {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 15px;
+  border-radius: 15px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.055);
+  backdrop-filter: blur(8px);
+  color: #f3f7f5;
+  font-size: 14.5px;
+  line-height: 1.8;
+  text-align: start;
+}
+.call-caption[hidden] {
+  display: none;
+}
+.call-caption.heard {
+  border-color: rgba(82, 181, 171, 0.22);
+  background: rgba(82, 181, 171, 0.08);
+}
+.call-caption.reply {
+  border-color: rgba(185, 167, 121, 0.24);
+  background: rgba(185, 167, 121, 0.075);
+}
+.call-who {
+  flex: none;
+  margin-top: 2px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.65;
+}
+.call-caption.heard .call-who {
+  background: rgba(82, 181, 171, 0.17);
+  color: #9be5dc;
+}
+.call-caption.reply .call-who {
+  background: rgba(185, 167, 121, 0.18);
+  color: #ead7ab;
+}
+.call-cap-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.call-foot {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 24px 28px;
+}
+.call-hint {
+  min-height: 19px;
+  max-width: 680px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: rgba(233, 239, 233, 0.6);
+}
+.call-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 22px;
+}
+.call-ctl {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  background: rgba(255, 255, 255, 0.085);
+  color: #f4f8f6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(8px);
+  transition: transform 0.1s, background 0.15s, color 0.15s, border-color 0.15s;
+}
+.call-ctl:hover {
+  background: rgba(255, 255, 255, 0.15);
+  transform: translateY(-1px);
+}
+.call-ctl:active {
+  transform: scale(0.94);
+}
+.call-ctl svg {
+  width: 25px;
+  height: 25px;
+}
+.call-ctl.muted {
+  background: rgba(239, 96, 104, 0.22);
+  border-color: rgba(239, 96, 104, 0.55);
+  color: #ffc2c6;
+}
+.call-ctl.end {
+  width: 68px;
+  height: 68px;
+  background: #b31725;
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #fff;
+  box-shadow: 0 10px 30px rgba(206, 17, 38, 0.35);
+}
+.call-ctl.end:hover {
+  background: #c91c2d;
+}
+.call-ctl.end svg {
+  width: 28px;
+  height: 28px;
+}
+@media (max-height: 640px) {
+  .call-head {
+    padding-top: 14px;
+  }
+  .call-orb-wrap {
+    width: 205px;
+    height: 205px;
+  }
+  .call-orb {
+    width: 122px;
+    height: 122px;
+  }
+  .call-orb svg {
+    width: 52px;
+    height: 52px;
+  }
+  .call-stage {
+    gap: 10px;
+  }
+  .call-captions {
+    max-height: 22vh;
+  }
+  .call-foot {
+    padding-bottom: 18px;
+    gap: 10px;
+  }
+  .call-ctl {
+    width: 52px;
+    height: 52px;
+  }
+  .call-ctl.end {
+    width: 60px;
+    height: 60px;
+  }
+}
