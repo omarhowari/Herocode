@@ -24,6 +24,7 @@
     update: null,
     updateBusy: false,
     updateProgress: null,
+    updatePctShown: null,
     voice: { rec: null, stream: null, chunks: [], startedAt: 0, timer: 0, busy: false, mime: 'audio/webm', cancel: false },
   };
 
@@ -1396,6 +1397,7 @@
     btn.hidden = false;
     if (state.updateBusy) {
       const pct = updatePct();
+      state.updatePctShown = pct;
       btn.disabled = true;
       btn.classList.add('busy');
       btn.classList.remove('has');
@@ -1462,7 +1464,7 @@
           ${
             state.updateBusy
               ? `<div class="upd-bar-wrap"><div class="upd-bar" style="width:${pct == null ? 6 : pct}%"></div></div>
-                 <div class="upd-hint">${pct == null ? 'جارٍ تحضير التحديث…' : `جارٍ تنزيل التحديث — ${pct}%`}</div>`
+                 <div class="upd-hint upd-progress-hint">${pct == null ? 'جارٍ تحضير التحديث…' : `جارٍ تنزيل التحديث — ${pct}%`}</div>`
               : ''
           }
           ${u.error ? `<div class="upd-hint err">تعذّر التحقق: ${escapeHtml(u.error)}</div>` : ''}
@@ -1476,10 +1478,20 @@
     </div>`;
   }
 
+  function applyUpdateProgressDom() {
+    if (state.modal !== 'update') return;
+    const pct = updatePct();
+    const bar = root.querySelector('.upd-bar');
+    if (bar) bar.style.width = `${pct == null ? 6 : pct}%`;
+    const hint = root.querySelector('.upd-progress-hint');
+    if (hint) hint.textContent = pct == null ? 'جارٍ تحضير التحديث…' : `جارٍ تنزيل التحديث — ${pct}%`;
+  }
+
   async function installUpdateFlow() {
     if (state.updateBusy) return;
     state.updateBusy = true;
     state.updateProgress = null;
+    state.updatePctShown = null;
     renderModal();
     renderUpdate();
     try {
@@ -2654,8 +2666,12 @@
         toast(`يتوفر إصدار جديد v${escapeHtml(ev.update.latest)} — اضغط أيقونة التحديث`, 'info', 6000);
       } else if (ev.type === 'progress') {
         state.updateProgress = { received: ev.received, total: ev.total };
-        renderUpdate();
-        if (state.modal === 'update') renderModal();
+        const pct = updatePct();
+        if (pct !== state.updatePctShown) {
+          state.updatePctShown = pct;
+          renderUpdate();
+          applyUpdateProgressDom();
+        }
       }
     });
   }

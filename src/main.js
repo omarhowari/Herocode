@@ -202,8 +202,15 @@ ipcMain.handle('update:state', () => lastUpdate);
 
 ipcMain.handle('update:install', async () => {
   if (!lastUpdate || !lastUpdate.available) throw new Error('لا يوجد تحديث متوفر الآن');
+  let lastProgress = 0;
   const res = await installUpdate(lastUpdate, {
-    onProgress: (received, total) => sendUpdateEvent({ type: 'progress', received, total }),
+    onProgress: (received, total) => {
+      const now = Date.now();
+      const done = total && received >= total;
+      if (!done && now - lastProgress < 150) return;
+      lastProgress = now;
+      sendUpdateEvent({ type: 'progress', received, total });
+    },
   });
   setTimeout(() => {
     abortAll();
