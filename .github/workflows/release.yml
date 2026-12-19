@@ -71,7 +71,11 @@ jobs:
       - name: Build installer
         run: node scripts/installer.js --skip-build
 
+      - name: Prepare stable installer name
+        shell: pwsh
+        run: Copy-Item "release/HeroCode-Setup-v${{ steps.ver.outputs.version }}-x64.exe" "release/HeroCode-Setup-x64.exe" -Force
+
       - name: Publish GitHub Release
-        run: node scripts/publish-github.js --notes-file .release-notes.md release/update.json "release/HeroCode-v${{ steps.ver.outputs.version }}-win-x64.zip" "release/HeroCode-Setup-v${{ steps.ver.outputs.version }}-x64.exe"
+        run: node scripts/publish-github.js --notes-file .release-notes.md release/update.json "release/HeroCode-v${{ steps.ver.outputs.version }}-win-x64.zip" "release/HeroCode-Setup-v${{ steps.ver.outputs.version }}-x64.exe" release/HeroCode-Setup-x64.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
