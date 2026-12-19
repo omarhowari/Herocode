@@ -12,6 +12,17 @@ const LIVE_TTL = 30 * 60 * 1000;
 
 const PROVIDERS = [
   {
+    id: 'qoder',
+    name: 'Qoder (مجاني)',
+    keyUrl: 'https://qoder.com',
+    keyHint: 'نماذج Qoder المجانية — تعمل تلقائياً عبر FreeLLMAPI أو مزوّد مجاني مهيّأ بدون حساب Qoder',
+    needsKey: false,
+    freeTier: true,
+    curated: true,
+    tagline: 'نماذج Qoder المجانية (Flash) — تعمل تلقائياً عبر FreeLLMAPI أو مزوّد مجاني مهيّأ',
+    order: 0,
+  },
+  {
     id: 'opencode',
     name: 'OpenCode Zen',
     baseUrl: 'https://opencode.ai/inference/openai/v1',
@@ -218,6 +229,105 @@ const FREE_RULES = {
 function isFreeModel(providerId, modelId, freeByCatalog) {
   const rule = FREE_RULES[providerId];
   return rule ? rule(modelId, freeByCatalog) : freeByCatalog;
+}
+
+/* نماذج Qoder المجانية: أسماء ودلالات مطابقة لكتالوج Qoder، وتُشغَّل عبر مصادر مجانية حقيقية
+   (FreeLLMAPI / OpenCode / NVIDIA / ModelScope / OpenRouter) بدون استخدام حساب Qoder أو إعادة بيع خدمته. */
+const QODER_FREE_MODELS = [
+  {
+    id: 'qwen3.8-flash',
+    name: 'Qwen3.8-Flash',
+    description: 'نموذج Qwen متعدد الوسائط متوازن بين القدرة والسرعة — مجاني لفترة محدودة في Qoder',
+    context: 262144,
+    vision: true,
+    reasoning: false,
+    backends: [
+      ['modelscope', 'Qwen/Qwen3.8-Flash-Next'],
+      ['freellmapi', 'free-router'],
+      ['freellmapi', 'qwen3.8-27b'],
+      ['freellmapi', 'qwen3.8-flash-next'],
+    ],
+  },
+  {
+    id: 'deepseek-flash',
+    name: 'DeepSeek-Flash',
+    description: 'DeepSeek-V4.1-Flash — استدلال سريع ووقت تنفيذ أقصر للمهام المعقدة، مجاني لفترة محدودة في Qoder',
+    context: 200000,
+    vision: true,
+    reasoning: true,
+    backends: [
+      ['opencode', 'deepseek-v4.1-flash-free'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214'],
+      ['freellmapi', 'deepseek-v4.1-flash-1017'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017'],
+      ['mistral', 'deepseek-v4-1-flash-1017'],
+      ['freellmapi', 'free-router'],
+    ],
+  },
+  {
+    id: 'glm-5.3-flash',
+    name: 'GLM-5.3-Flash',
+    description: 'نموذج Zhipu متعدد الوسائط بفهم عميق للصور والفيديو والتحليل والبحث',
+    context: 200000,
+    vision: true,
+    reasoning: false,
+    backends: [
+      ['opencode', 'glm-5.3-flash-free'],
+      ['nvidia', 'z-ai/glm-5.3-flash'],
+      ['zhipuai', 'glm-5.3-flash'],
+      ['openrouter', 'z-ai/glm-5.3:free'],
+      ['freellmapi', 'glm-5.3-flash'],
+      ['freellmapi', 'free-router'],
+    ],
+  },
+  {
+    id: 'minimax-m3.1-flash',
+    name: 'MiniMax-M3.1-Flash',
+    description: 'نموذج MiniMax Flash متعدد الوسائط للبرمجة والوكلاء وسير العمل المعقد',
+    context: 262144,
+    vision: true,
+    reasoning: false,
+    backends: [
+      ['opencode', 'minimax-m3.1-flash-free'],
+      ['nvidia', 'minimaxai/minimax-m3.1-flash'],
+      ['freellmapi', 'minimax-m3.1-flash'],
+      ['freellmapi', 'free-router'],
+    ],
+  },
+  {
+    id: 'qwen3.8-omni-flash',
+    name: 'Qwen3.8-Omni-Flash',
+    description: 'نموذج Qwen متعدد الوسائط (نص وصورة وصوت) لفهم المحتوى السمعي والبصري الطويل',
+    context: 262144,
+    vision: true,
+    reasoning: false,
+    backends: [
+      ['modelscope', 'Qwen/Qwen3.8-Flash-Next'],
+      ['freellmapi', 'free-router'],
+      ['freellmapi', 'qwen3.8-27b'],
+      ['freellmapi', 'qwen3.8-flash-next'],
+    ],
+  },
+];
+
+function qoderBackendModel(q) {
+  return {
+    key: `qoder::${q.id}`,
+    provider: 'qoder',
+    providerName: 'Qoder (مجاني)',
+    id: q.id,
+    name: q.name,
+    label: q.name,
+    context: q.context || null,
+    output: null,
+    tools: true,
+    reasoning: Boolean(q.reasoning),
+    vision: Boolean(q.vision),
+    free: true,
+    local: false,
+    description: q.description || '',
+    source: 'qoder-free',
+  };
 }
 
 function hasVision(m) {
@@ -718,6 +828,23 @@ async function buildCatalog(settings, { refresh = false } = {}) {
     }
   }
 
+  // 5) نماذج Qoder المجانية (أسماء Qoder مع ربطها بمصادر مجانية حقيقية متاحة)
+  const providerById = new Map(providers.map((p) => [p.id, p]));
+  const backendReady = (pid, mid) => {
+    if (!byKey.has(`${pid}::${mid}`)) return false;
+    const meta = providerById.get(pid);
+    if (!meta) return false;
+    if (meta.local || meta.gateway || meta.custom || !meta.needsKey) return true;
+    return Boolean(settings.apiKeys && settings.apiKeys[pid]);
+  };
+  for (const q of QODER_FREE_MODELS) {
+    const m = qoderBackendModel(q);
+    const via = (q.backends || []).find(([pid, mid]) => backendReady(pid, mid));
+    m.available = Boolean(via);
+    m.via = via ? `${via[0]}::${via[1]}` : null;
+    byKey.set(m.key, m);
+  }
+
   const orderOf = (pid) => {
     const p = providers.find((x) => x.id === pid);
     return p ? p.order : 99;
@@ -733,9 +860,12 @@ async function buildCatalog(settings, { refresh = false } = {}) {
   const providerOut = providers
     .map((p) => {
       const own = models.filter((m) => m.provider === p.id);
-      const configured = p.gateway
-        ? own.length > 0
-        : p.local || p.custom || !p.needsKey || Boolean(settings.apiKeys[p.id]) || (p.id === 'google' && Boolean(settings.apiKeys.google));
+      const configured =
+        p.id === 'qoder'
+          ? own.some((m) => m.available)
+          : p.gateway
+            ? own.length > 0
+            : p.local || p.custom || !p.needsKey || Boolean(settings.apiKeys[p.id]) || (p.id === 'google' && Boolean(settings.apiKeys.google));
       return {
         id: p.id,
         name: p.name,
@@ -748,6 +878,7 @@ async function buildCatalog(settings, { refresh = false } = {}) {
         local: Boolean(p.local),
         custom: Boolean(p.custom),
         gateway: Boolean(p.gateway),
+        curated: Boolean(p.curated),
         order: p.order,
         configured,
         modelCount: own.length,
@@ -794,6 +925,32 @@ async function resolveModel(modelKey, settings, opts = {}) {
     provider = catalog.providers.find((p) => p.id === parts[0]);
   }
   if (!provider) throw new Error('النموذج المحدد غير متوفر. اختر نموذجاً آخر من قائمة النماذج.');
+  if (model && model.provider === 'qoder') {
+    const q = QODER_FREE_MODELS.find((x) => x.id === model.id);
+    let picked = null;
+    for (const [pid, mid] of (q && q.backends) || []) {
+      const bm = catalog.models.find((m) => m.key === `${pid}::${mid}`);
+      if (!bm) continue;
+      const bp = catalog.providers.find((p) => p.id === pid);
+      if (!bp || !bp.configured || !bp.online) continue;
+      picked = { bm, bp };
+      break;
+    }
+    if (!picked) {
+      throw new Error(
+        `«${model.label || model.name}» غير متاح حالياً — شغّل FreeLLMAPI المجاني أو أضف مفتاح مزوّد مجاني (ModelScope / NVIDIA / OpenCode / OpenRouter) ثم حدّث قائمة النماذج.`
+      );
+    }
+    model = {
+      ...model,
+      id: picked.bm.id,
+      via: picked.bm.key,
+      vision: Boolean(model.vision || picked.bm.vision),
+      tools: picked.bm.tools !== false,
+    };
+    provider = picked.bp;
+    id = picked.bm.id;
+  }
   let apiKey = settings.apiKeys[provider.id] || '';
   if (provider.id === 'freellmapi') {
     if (!apiKey) apiKey = freeLlmApiConfig(settings).token;

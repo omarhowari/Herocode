@@ -468,6 +468,8 @@ ipcMain.handle('speech:tts', async (_e, payload) => {
 
 async function runChat(payload, sender) {
   const { sessionId, history, modelKey, workspace } = payload || {};
+  const reqAutoRoute = payload && typeof payload.autoRoute === 'boolean' ? payload.autoRoute : null;
+  const reqAutoFailover = payload && typeof payload.autoFailover === 'boolean' ? payload.autoFailover : null;
   if (!sessionId || !Array.isArray(history)) throw new Error('طلب غير صالح');
   if (activeRuns.has(sessionId)) throw new Error('هناك طلب قيد التنفيذ بالفعل في هذه الجلسة');
   if (auth.isConfigured() && !(auth.getState().session)) {
@@ -527,8 +529,8 @@ async function runChat(payload, sender) {
       emit,
       askApproval,
       signal: ac.signal,
-      autoRoute: settings.autoModel !== false,
-      autoFailover: settings.autoFailover !== false,
+      autoRoute: reqAutoRoute !== null ? reqAutoRoute : settings.autoModel !== false,
+      autoFailover: reqAutoFailover !== null ? reqAutoFailover : settings.autoFailover !== false,
     });
   } finally {
     activeRuns.delete(sessionId);
@@ -599,6 +601,15 @@ if (!gotLock) {
       stopRun: (sessionId) => stopSession(sessionId),
       resolveApproval: (approvalId, decision) => resolveApprovalById(approvalId, decision),
       isRunning: (sessionId) => activeRuns.has(sessionId),
+      getCatalog: async () => {
+        const s = store.getSettings();
+        try {
+          await ensureGateway(s);
+        } catch {
+          /* البوابة المحلية اختيارية */
+        }
+        return getCatalog(s);
+      },
       onSessionsChange: () => {
         try {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sessions:refresh');

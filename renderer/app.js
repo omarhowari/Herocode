@@ -81,8 +81,11 @@
   };
   const MIC_ICON =
     '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>';
-  const LOGO_SVG = (cls) =>
-    `<svg class="${cls}" viewBox="0 0 32 32" aria-hidden="true"><rect x="1.5" y="1.5" width="29" height="29" rx="7" fill="#002623" stroke="#b9a779" stroke-opacity=".55" stroke-width="1"/><path d="M11.6 9.4 L6.4 16 L11.6 22.6 M20.4 9.4 L25.6 16 L20.4 22.6" fill="none" stroke="#b9a779" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><polygon points="16,12.6 16.88,14.79 19.23,14.95 17.43,16.46 18,18.75 16,17.5 14,18.75 14.57,16.46 12.77,14.95 15.12,14.79" fill="#ce1126"/></svg>`;
+  let logoSeq = 0;
+  const LOGO_SVG = (cls) => {
+    const u = 'hcLogo' + ++logoSeq;
+    return `<svg class="${cls}" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="${u}T" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b604e"/><stop offset=".55" stop-color="#053a31"/><stop offset="1" stop-color="#021817"/></linearGradient><linearGradient id="${u}G" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fae6a6"/><stop offset=".55" stop-color="#d3b370"/><stop offset="1" stop-color="#9b793f"/></linearGradient><radialGradient id="${u}I" cx=".35" cy=".3" r=".85"><stop offset="0" stop-color="#fffdf4"/><stop offset="1" stop-color="#e3d7bb"/></radialGradient><linearGradient id="${u}R" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ee2a3c"/><stop offset="1" stop-color="#ae0e23"/></linearGradient></defs><rect x="1.2" y="1.2" width="29.6" height="29.6" rx="7.2" fill="url(#${u}T)" stroke="url(#${u}G)" stroke-width=".9"/><path d="M10.9 8.5 L5.1 16 L10.9 23.5 M21.1 8.5 L26.9 16 L21.1 23.5" fill="none" stroke="url(#${u}G)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="5.2" fill="url(#${u}G)"/><circle cx="16" cy="16" r="4.8" fill="url(#${u}I)"/><polygon points="16,12.9 16.79,14.91 18.95,15.04 17.28,16.42 17.82,18.51 16,17.35 14.18,18.51 14.72,16.42 13.05,15.04 15.21,14.91" fill="url(#${u}R)"/></svg>`;
+  };
 
   const SEND_ICON =
     '<svg viewBox="0 0 24 24" width="17" height="17" style="transform:scaleX(-1)" aria-hidden="true"><path fill="currentColor" d="M3.4 20.4l17.45-7.48a1 1 0 000-1.84L3.4 3.6a.993.993 0 00-1.39.91L2 9.12c0 .5.37.93.87.99L17 12 2.87 13.88c-.5.07-.87.5-.87 1l.01 4.61c0 .71.73 1.2 1.39.91z"/></svg>';
@@ -1932,6 +1935,10 @@
       return;
     }
     if (state.current && Array.isArray(state.current.messages) && state.current.messages.length === 0) {
+      if (state.attachments && state.attachments.length) {
+        state.attachments = [];
+        renderAttachments();
+      }
       if (els.input) els.input.focus();
       return;
     }
@@ -2647,9 +2654,10 @@
       const own = cat.models.filter((m) => m.provider === p.id && matches(m));
       if (!own.length) continue;
       shown += own.length;
+      const isQoder = p.id === 'qoder';
       const status = p.configured
-        ? `<span class="pg-status ok">● ${p.local ? 'يعمل محلياً' : 'جاهز'}</span>`
-        : `<span class="pg-status need">يتطلب مفتاحاً</span>`;
+        ? `<span class="pg-status ok">● ${p.local ? 'يعمل محلياً' : isQoder ? 'جاهز عبر مزوّد مجاني' : 'جاهز'}</span>`
+        : `<span class="pg-status need">${isQoder ? 'شغّل FreeLLMAPI أو أضف مفتاح مزوّد' : 'يتطلب مفتاحاً'}</span>`;
       parts.push(`<div class="provider-group">
         <div class="pg-head">
           <span class="pg-name">${escapeHtml(p.name)}</span>
@@ -2661,13 +2669,15 @@
         ${own
           .map((m) => {
             const selected = state.settings.model === m.key;
-            return `<button class="model-row ${selected ? 'selected' : ''}" type="button" data-model="${escapeHtml(m.key)}">
+            const unavailable = m.available === false;
+            return `<button class="model-row ${selected ? 'selected' : ''} ${unavailable ? 'unavailable' : ''}" type="button" data-model="${escapeHtml(m.key)}" title="${escapeHtml(m.description || '')}">
               <div class="mr-main">
                 <div class="mr-name">${escapeHtml(modelLabel(m))}${m.reasoning ? '<span class="badge tool">استدلال</span>' : ''}</div>
                 <div class="mr-id">${escapeHtml(m.id)}</div>
               </div>
               <div class="mr-badges">
                 ${m.free ? '<span class="badge free">مجاني</span>' : ''}
+                ${unavailable ? '<span class="badge warn">غير متاح الآن</span>' : ''}
                 ${m.local ? '<span class="badge local">محلي</span>' : ''}
                 ${m.tools === false ? '<span class="badge warn">بدون أدوات</span>' : ''}
                 ${m.vision ? '<span class="badge tool">رؤية</span>' : ''}
@@ -2689,6 +2699,10 @@
   async function selectModel(key) {
     const m = state.catalog.models.find((x) => x.key === key);
     if (!m) return;
+    if (m.available === false) {
+      toast(`«${modelLabel(m)}» غير متاح الآن — شغّل FreeLLMAPI أو أضف مفتاح مزوّد مجاني ثم حدّث القائمة`, 'info', 4200);
+      return;
+    }
     state.settings = await api.setSettings({ model: key });
     if (state.current && !state.current.messages.length) {
       state.current.model = key;

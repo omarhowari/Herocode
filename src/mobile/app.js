@@ -2,6 +2,7 @@
   const app = document.getElementById('app');
   const TOKEN_KEY = 'hero.token';
   const USER_KEY = 'hero.user';
+  const MODEL_KEY = 'hero.model';
 
   const state = {
     token: localStorage.getItem(TOKEN_KEY) || '',
@@ -18,6 +19,12 @@
     loginError: '',
     needsSetup: false,
     toastTimer: null,
+    modelKey: localStorage.getItem(MODEL_KEY) || '',
+    modelsData: null,
+    modelsBusy: false,
+    modelSheetOpen: false,
+    modelSearch: '',
+    modelError: '',
   };
 
   function escapeHtml(s) {
@@ -128,6 +135,199 @@
     state.pollTimer = null;
   }
 
+  /* ------------------------------ النماذج ------------------------------ */
+
+  function findModel(key) {
+    const d = state.modelsData;
+    if (!d || !Array.isArray(d.models)) return null;
+    return d.models.find((m) => m && m.key === key) || null;
+  }
+
+  function modelDisplay(key) {
+    if (!key) return '';
+    const m = findModel(key);
+    if (m) return m.label || m.name || m.id || String(key).replace(/^[^:]+::/, '');
+    return String(key).replace(/^[^:]+::/, '');
+  }
+
+  async function ensureModels(force) {
+    if (!state.token) return null;
+    if (state.modelsData && !force) return state.modelsData;
+    if (state.modelsBusy) return state.modelsData;
+    state.modelsBusy = true;
+    state.modelError = '';
+    try {
+      const r = await api('/api/models');
+      state.modelsData = r || { providers: [], models: [] };
+      if (state.modelSheetOpen) renderModelRows();
+      if (state.view === 'chat') updateChat(true);
+      return state.modelsData;
+    } catch (err) {
+      state.modelError = String((err && err.message) || err);
+      if (state.modelSheetOpen) renderModelRows();
+      return state.modelsData;
+    } finally {
+      state.modelsBusy = false;
+    }
+  }
+
+  function openModelSheet() {
+    state.modelSheetOpen = true;
+    state.modelSearch = '';
+    renderModelSheet();
+    if (!state.modelsData) ensureModels(false);
+  }
+
+  function closeModelSheet() {
+    state.modelSheetOpen = false;
+    const el = document.getElementById('model-sheet');
+    if (el) {
+      el.hidden = true;
+      el.innerHTML = '';
+    }
+  }
+
+  function renderModelSheet() {
+    const el = document.getElementById('model-sheet');
+    if (!el) return;
+    if (!state.modelSheetOpen) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    el.hidden = false;
+    el.innerHTML = `<div class="sheet-backdrop" data-sheet-close></div>
+      <div class="sheet" role="dialog" aria-modal="true" aria-label="اختيار النموذج">
+        <div class="sheet-head">
+          <div class="sh-title">اختر النموذج</div>
+          <button class="sheet-close" type="button" data-sheet-close title="إغلاق">×</button>
+        </div>
+        <input class="sheet-search" id="model-search" type="search" placeholder="ابحث عن نموذج…" value="${escapeHtml(state.modelSearch)}" autocomplete="off" spellcheck="false" />
+        <div class="sheet-body" id="model-sheet-body"></div>
+      </div>`;
+    el.querySelectorAll('[data-sheet-close]').forEach((b) => b.addEventListener('click', closeModelSheet));
+    const search = document.getElementById('model-search');
+    if (search) {
+      search.addEventListener('input', () => {
+        state.modelSearch = search.value || '';
+        renderModelRows();
+      });
+    }
+    const body = document.getElementById('model-sheet-body');
+    if (body) {
+      body.addEventListener('click', (e) => {
+        const row = e.target.closest('[data-pick]');
+        if (row) pickModel(row.dataset.pick || '');
+      });
+    }
+    renderModelRows();
+  }
+
+  function renderModelRows() {
+    const body = document.getElementById('model-sheet-body');
+    if (!body) return;
+    const data = state.modelsData;
+    if (!data) {
+      body.innerHTML = state.modelError
+        ? `<div class="sheet-empty">${escapeHtml(state.modelError)}</div>`
+        : '<div class="sheet-empty">جارٍ تحميل النماذج…</div>';
+      return;
+    }
+    const q = String(state.modelSearch || '').trim().toLowerCase();
+    const models = Array.isArray(data.models) ? data.models : [];
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const autoOn = !state.modelKey;
+    const parts = [];
+    parts.push(`<button class="pick-row auto-row ${autoOn ? 'selected' : ''}" type="button" data-pick="__auto__">
+      <div class="pr-main">
+        <div class="pr-name">تلقائي حسب المهمة</div>
+        <div class="pr-sub">Hero يختار أنسب نموذج مجاني لكل طلب ويبدّل تلقائياً عند نفاد الحد</div>
+      </div>
+      <div class="pr-badges"><span class="pr-badge auto">تلقائي</span></div>
+      ${autoOn ? '<span class="pr-check">✓</span>' : ''}
+    </button>`);
+    const ordered = providers
+      .filter((p) => p && (p.id === 'qoder' || p.configured))
+      .slice()
+      .sort((a, b) =>
+        a.id === 'qoder' ? -1 : b.id === 'qoder' ? 1 : (Number(a.order) || 99) - (Number(b.order) || 99)
+      );
+    let totalShown = 0;
+    for (const p of ordered) {
+      let own = models.filter((m) => m && m.provider === p.id);
+      if (p.id !== 'qoder') own = own.filter((m) => m.free);
+      if (q) {
+        own = own.filter((m) =>
+          `${m.name || ''} ${m.label || ''} ${m.id || ''} ${m.providerName || ''} ${m.description || ''}`
+            .toLowerCase()
+            .includes(q)
+        );
+      }
+      if (!own.length) continue;
+      totalShown += own.length;
+      const isQoder = p.id === 'qoder';
+      const stateBadge = isQoder && !p.configured
+        ? '<span class="pr-badge warn">غير متاح الآن</span>'
+        : '<span class="pr-badge ok">جاهز</span>';
+      parts.push(`<div class="pg-wrap">
+        <div class="pg-title">
+          <span class="pg-name">${escapeHtml(p.name || p.id)}</span>
+          ${p.freeTier || isQoder ? '<span class="pr-badge free">مجاني</span>' : ''}
+          ${stateBadge}
+        </div>
+        ${p.tagline ? `<div class="pg-tagline">${escapeHtml(p.tagline)}</div>` : ''}
+        ${own
+          .map((m) => {
+            const sel = state.modelKey === m.key;
+            const dis = m.available === false;
+            const badges = [];
+            if (m.free) badges.push('<span class="pr-badge free">مجاني</span>');
+            if (m.vision) badges.push('<span class="pr-badge tool">رؤية</span>');
+            if (m.reasoning) badges.push('<span class="pr-badge tool">استدلال</span>');
+            if (dis) badges.push('<span class="pr-badge warn">غير متاح الآن</span>');
+            const sub = dis
+              ? 'شغّل FreeLLMAPI أو أضف مزوّداً مجانياً لتفعيله'
+              : m.description || String(m.id || '').replace(/^[^:]+::/, '');
+            return `<button class="pick-row ${sel ? 'selected' : ''} ${dis ? 'disabled' : ''}" type="button" data-pick="${escapeHtml(
+              m.key
+            )}" ${dis ? 'disabled' : ''}>
+              <div class="pr-main">
+                <div class="pr-name">${escapeHtml(m.label || m.name || m.id)}</div>
+                <div class="pr-sub">${escapeHtml(sub)}</div>
+              </div>
+              <div class="pr-badges">${badges.join('')}</div>
+              ${sel ? '<span class="pr-check">✓</span>' : ''}
+            </button>`;
+          })
+          .join('')}
+      </div>`);
+    }
+    if (state.modelError) parts.push(`<div class="sheet-empty">${escapeHtml(state.modelError)}</div>`);
+    else if (!totalShown) parts.push('<div class="sheet-empty">لا توجد نماذج مطابقة — جرّب بحثاً آخر.</div>');
+    body.innerHTML = parts.join('');
+  }
+
+  function pickModel(key) {
+    if (key === '__auto__' || !key) {
+      state.modelKey = '';
+      localStorage.removeItem(MODEL_KEY);
+      closeModelSheet();
+      if (state.view === 'chat') updateChat(true);
+      toast('التوجيه التلقائي حسب المهمة');
+      return;
+    }
+    const m = findModel(key);
+    if (m && m.available === false) {
+      toast('هذا النموذج غير متاح الآن — شغّل FreeLLMAPI أو أضف مزوّداً مجانياً');
+      return;
+    }
+    state.modelKey = key;
+    localStorage.setItem(MODEL_KEY, key);
+    closeModelSheet();
+    if (state.view === 'chat') updateChat(true);
+    toast(`تم اختيار: ${modelDisplay(key)}`);
+  }
+
   /* ------------------------------ الدخول ------------------------------ */
 
   function showLogin(msg) {
@@ -235,6 +435,7 @@
     } catch (e) {
       /* تجاهل */
     }
+    ensureModels(false);
   }
 
   function renderList(loading) {
@@ -324,6 +525,7 @@
     state.pollErrors = 0;
     if (push) history.pushState({ view: 'chat', id }, '');
     renderChatShell();
+    ensureModels(false);
     try {
       const r = await api('/api/sessions/' + encodeURIComponent(id));
       state.current = r.session;
@@ -340,7 +542,7 @@
     app.innerHTML = `<div class="chat-view">
       <div class="topbar">
         <button class="tb-btn" type="button" id="btn-back" title="رجوع">→</button>
-        <div class="tb-title" id="chat-title">…<span class="tb-sub" id="chat-model"></span></div>
+        <div class="tb-title" id="chat-title">…<button class="model-sub" type="button" id="btn-model-pick" title="اختيار النموذج"><span id="chat-model">تلقائي</span><span class="ms-caret">▾</span></button></div>
         <button class="tb-btn" type="button" id="btn-refresh-chat" title="تحديث">⟳</button>
       </div>
       <div class="msgs" id="msgs"></div>
@@ -349,9 +551,12 @@
         <textarea id="input" rows="1" placeholder="اكتب مهمتك هنا…"></textarea>
         <button class="send-btn" type="button" id="btn-send" title="إرسال">➤</button>
       </div>
+      <div id="model-sheet" class="sheet-wrap" hidden></div>
     </div>`;
     document.getElementById('btn-back').addEventListener('click', () => history.back());
     document.getElementById('btn-refresh-chat').addEventListener('click', () => tick(true));
+    const pickBtn = document.getElementById('btn-model-pick');
+    if (pickBtn) pickBtn.addEventListener('click', openModelSheet);
     const input = document.getElementById('input');
     input.addEventListener('input', () => {
       input.style.height = 'auto';
@@ -485,8 +690,18 @@
       titleEl.firstChild.nodeValue = session.title || 'جلسة جديدة';
     }
     if (modelEl) {
-      const modelName = (live && live.activeModel && live.activeModel.name) || (session && session.model) || '';
-      modelEl.textContent = modelName ? String(modelName).replace(/^[^:]+::/, '') : '';
+      let modelName = '';
+      if (live && live.running && live.activeModel && live.activeModel.name) {
+        modelName = String(live.activeModel.name).replace(/^[^:]+::/, '');
+      } else if (state.modelKey) {
+        modelName = modelDisplay(state.modelKey);
+      } else if (live && live.activeModel && live.activeModel.name) {
+        modelName = String(live.activeModel.name).replace(/^[^:]+::/, '');
+      } else if (session && session.model) {
+        modelName = modelDisplay(session.model);
+      }
+      modelEl.textContent = modelName || 'تلقائي';
+      modelEl.classList.toggle('selected', Boolean(state.modelKey));
     }
     const msgsEl = document.getElementById('msgs');
     const liveEl = document.getElementById('live');
@@ -545,7 +760,8 @@
     state.sending = true;
     updateComposer(false);
     try {
-      await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/chat', { method: 'POST', body: { text } });
+      const body = state.modelKey ? { text, modelKey: state.modelKey, autoRoute: false } : { text, autoRoute: true };
+      await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/chat', { method: 'POST', body });
       input.value = '';
       input.style.height = 'auto';
       state.sending = false;

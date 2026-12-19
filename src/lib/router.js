@@ -74,6 +74,7 @@ function usableModels(catalog, settings) {
   for (const m of catalog.models) {
     const p = byId.get(m.provider);
     if (!p) continue;
+    if (m.provider === 'qoder' && m.available === false) continue;
     if (p.local) {
       if (!p.online) continue;
     } else if (!p.configured) {

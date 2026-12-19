@@ -124,10 +124,14 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, signal, hea
     body.tool_choice = 'auto';
   }
   let res;
+  const headerCtrl = new AbortController();
+  const headerTimer = setTimeout(() => headerCtrl.abort(), 60000);
+  const fetchSignal =
+    signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, headerCtrl.signal]) : signal || headerCtrl.signal;
   try {
     res = await fetch(url, {
       method: 'POST',
-      signal,
+      signal: fetchSignal,
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream, application/json',
@@ -138,10 +142,22 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, signal, hea
       body: JSON.stringify(body),
     });
   } catch (err) {
-    if (err.name === 'AbortError') throw err;
+    if ((signal && signal.aborted) || err.name === 'AbortError') {
+      if (signal && signal.aborted) throw err;
+      const e = new Error(`انتهت مهلة الاتصال بالمزوّد (${url})`);
+      e.status = 504;
+      throw e;
+    }
+    if (headerCtrl.signal.aborted) {
+      const e = new Error(`انتهت مهلة الاتصال بالمزوّد (${url})`);
+      e.status = 504;
+      throw e;
+    }
     const e = new Error(`تعذّر الاتصال بالمزوّد (${url}): ${err.message}`);
     e.status = 0;
     throw e;
+  } finally {
+    clearTimeout(headerTimer);
   }
 
   if (!res.ok) {

@@ -2056,6 +2056,12 @@ button:disabled {
   background: var(--bg-elev-2);
   border-color: var(--border-strong);
 }
+.model-row.unavailable {
+  opacity: 0.55;
+}
+.model-row.unavailable:hover {
+  opacity: 0.8;
+}
 .model-row .mr-main {
   flex: 1;
   min-width: 0;

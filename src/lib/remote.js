@@ -78,7 +78,7 @@ function newLive() {
   };
 }
 
-function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning, onSessionsChange }) {
+function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning, onSessionsChange, getCatalog }) {
   const notifySessions = () => {
     try {
       if (typeof onSessionsChange === "function") onSessionsChange();
@@ -470,9 +470,9 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
 
   /* ------------------------------ المسارات ------------------------------ */
 
-  async function runChatRemote(sessionId, history, modelKey, workspace) {
+  async function runChatRemote(sessionId, history, modelKey, workspace, extra) {
     try {
-      const result = await startRun({ sessionId, history, modelKey, workspace });
+      const result = await startRun({ sessionId, history, modelKey, workspace, ...(extra || {}) });
       const session = store.getSession(sessionId);
       if (session) {
         session.messages = result && Array.isArray(result.messages) ? result.messages : history;
@@ -552,6 +552,57 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
 
     if (p === '/api/status' && method === 'GET') return json(res, 200, status());
 
+    if (p === '/api/models' && method === 'GET') {
+      try {
+        const cat =
+          typeof getCatalog === 'function'
+            ? await getCatalog()
+            : await require('./catalog').getCatalog(store.getSettings());
+        const providers = (cat.providers || []).map((x) => ({
+          id: x.id,
+          name: x.name,
+          tagline: String(x.tagline || '').slice(0, 180),
+          configured: Boolean(x.configured),
+          local: Boolean(x.local),
+          freeTier: Boolean(x.freeTier),
+          needsKey: Boolean(x.needsKey),
+          curated: Boolean(x.curated),
+          order: Number(x.order) || 99,
+          modelCount: Number(x.modelCount) || 0,
+          freeModelCount: Number(x.freeModelCount) || 0,
+        }));
+        const models = (cat.models || []).map((m) => ({
+          key: m.key,
+          provider: m.provider,
+          providerName: m.providerName || '',
+          id: m.id,
+          name: m.name,
+          label: m.label || null,
+          description: String(m.description || '').slice(0, 400),
+          free: Boolean(m.free),
+          local: Boolean(m.local),
+          vision: Boolean(m.vision),
+          tools: m.tools !== false,
+          reasoning: Boolean(m.reasoning),
+          context: Number(m.context) || null,
+          available: m.available !== false,
+          via: m.via || null,
+          source: m.source || '',
+        }));
+        const settings = store.getSettings();
+        return json(res, 200, {
+          providers,
+          models,
+          stats: cat.stats || null,
+          updatedAt: cat.updatedAt || null,
+          activeModelKey: settings.model || null,
+          routeTier: settings.routeTier || 'auto',
+        });
+      } catch (err) {
+        return json(res, 502, { error: `تعذّر تحميل قائمة النماذج: ${String((err && err.message) || err)}` });
+      }
+    }
+
     if (p === '/api/sessions' && method === 'GET') return json(res, 200, { sessions: store.listSessions() });
 
     if (p === '/api/sessions' && method === 'POST') {
@@ -608,10 +659,14 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         notifySessions();
         live.set(sid, newLive());
         const history = session.messages.slice();
-        const modelKey = body.modelKey || session.model || settings.model || null;
+        const reqModel = typeof body.modelKey === 'string' ? body.modelKey.trim().slice(0, 200) : '';
+        const modelKey = reqModel || session.model || settings.model || null;
         const workspace = session.workspace || settings.workspace || null;
+        const extra = {};
+        if (typeof body.autoRoute === 'boolean') extra.autoRoute = body.autoRoute;
+        if (typeof body.autoFailover === 'boolean') extra.autoFailover = body.autoFailover;
         json(res, 202, { ok: true });
-        runChatRemote(sid, history, modelKey, workspace);
+        runChatRemote(sid, history, modelKey, workspace, extra);
         return;
       }
 
