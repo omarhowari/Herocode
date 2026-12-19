@@ -1,0 +1,598 @@
+(function () {
+  const app = document.getElementById('app');
+  const TOKEN_KEY = 'hero.token';
+  const USER_KEY = 'hero.user';
+
+  const state = {
+    token: localStorage.getItem(TOKEN_KEY) || '',
+    username: localStorage.getItem(USER_KEY) || '',
+    view: 'loading',
+    sessions: [],
+    current: null,
+    live: null,
+    polling: false,
+    pollTimer: null,
+    chatId: null,
+    lastSig: '',
+    sending: false,
+    loginError: '',
+    needsSetup: false,
+    toastTimer: null,
+  };
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function fmt(text) {
+    const parts = String(text || '').split('```');
+    let out = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 0) {
+        out += escapeHtml(parts[i])
+          .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+          .replace(/\n/g, '<br>');
+      } else {
+        let body = parts[i];
+        const nl = body.indexOf('\n');
+        if (nl >= 0) body = body.slice(nl + 1);
+        out += `<pre><code>${escapeHtml(body)}</code></pre>`;
+      }
+    }
+    return out;
+  }
+
+  function arTime(ts) {
+    if (!ts) return '';
+    const diff = Date.now() - ts;
+    if (diff < 60000) return 'الآن';
+    if (diff < 3600000) return `منذ ${Math.floor(diff / 60000)} د`;
+    if (diff < 86400000) return `منذ ${Math.floor(diff / 3600000)} س`;
+    if (diff < 7 * 86400000) return `منذ ${Math.floor(diff / 86400000)} ي`;
+    const d = new Date(ts);
+    return `${d.getDate()}/${d.getMonth() + 1}`;
+  }
+
+  function toolLabel(name) {
+    const map = {
+      run_command: 'تنفيذ أمر',
+      read_file: 'قراءة ملف',
+      write_file: 'كتابة ملف',
+      edit_file: 'تعديل ملف',
+      list_files: 'استعراض مجلد',
+      search_files: 'بحث في الملفات',
+      create_xlsx: 'إنشاء ملف Excel',
+      web_search: 'بحث في الإنترنت',
+      fetch_url: 'جلب صفحة',
+      update_memory: 'تحديث الذاكرة',
+      save_memory: 'حفظ معلومة',
+    };
+    return map[name] || name || 'أداة';
+  }
+
+  function toast(msg) {
+    const old = document.querySelector('.toast');
+    if (old) old.remove();
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = msg;
+    document.body.appendChild(el);
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => el.remove(), 2800);
+  }
+
+  async function api(path, opts) {
+    const o = opts || {};
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.token) headers.Authorization = 'Bearer ' + state.token;
+    let res;
+    try {
+      res = await fetch(path, {
+        method: o.method || 'GET',
+        headers,
+        body: o.body ? JSON.stringify(o.body) : undefined,
+        cache: 'no-store',
+      });
+    } catch (e) {
+      throw new Error('تعذّر الاتصال بالكمبيوتر — تأكد أن Hero Code مفتوح على الكمبيوتر والإنترنت متاح');
+    }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (e) {
+      /* ليست JSON */
+    }
+    if (res.status === 401) {
+      clearSession();
+      showLogin((data && data.error) || 'انتهت الجلسة — سجّل الدخول من جديد');
+      throw new Error('انتهت الجلسة');
+    }
+    if (!res.ok) throw new Error((data && data.error) || `خطأ ${res.status}`);
+    return data;
+  }
+
+  function clearSession() {
+    state.token = '';
+    state.username = '';
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+  }
+
+  function stopPolling() {
+    state.polling = false;
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+
+  /* ------------------------------ الدخول ------------------------------ */
+
+  function showLogin(msg) {
+    stopPolling();
+    state.view = 'login';
+    state.loginError = msg || '';
+    state.chatId = null;
+    renderLogin();
+    fetch('/api/ping')
+      .then((r) => r.json())
+      .then((p) => {
+        state.needsSetup = Boolean(p && p.needsSetup);
+        if (state.view === 'login' && state.needsSetup) renderLogin();
+      })
+      .catch(() => {});
+  }
+
+  function changeServerLink() {
+    if (!(window.HeroApp && typeof window.HeroApp.changeServer === 'function')) return '';
+    return '<button class="btn-ghost" type="button" id="change-server">⚙ تغيير رابط الكمبيوتر</button>';
+  }
+
+  function renderLogin() {
+    app.innerHTML = `<div class="login">
+      <div class="brand">
+        <h1>Hero Code</h1>
+        <p>وكيل البرمجة على كمبيوترك — من هاتفك</p>
+      </div>
+      ${
+        state.needsSetup
+          ? '<div class="hint-box">لم يُنشأ حساب بعد. افتح Hero Code على الكمبيوتر ← الإعدادات ← <b>الهاتف (التحكم عن بُعد)</b> ← أنشئ اسم مستخدم وكلمة مرور، ثم سجّل الدخول هنا.</div>'
+          : ''
+      }
+      ${state.loginError ? `<div class="err-box">${escapeHtml(state.loginError)}</div>` : ''}
+      <div>
+        <label for="lg-user">اسم المستخدم</label>
+        <input id="lg-user" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="اسم المستخدم" value="${escapeHtml(state.username)}" />
+      </div>
+      <div>
+        <label for="lg-pass">كلمة المرور</label>
+        <input id="lg-pass" type="password" autocomplete="current-password" placeholder="كلمة المرور" />
+      </div>
+      <button class="btn-primary" type="button" id="lg-btn">تسجيل الدخول</button>
+      ${changeServerLink()}
+    </div>`;
+    const btn = document.getElementById('lg-btn');
+    const user = document.getElementById('lg-user');
+    const pass = document.getElementById('lg-pass');
+    const submit = async () => {
+      const u = user.value.trim();
+      const p = pass.value;
+      if (!u || !p) {
+        state.loginError = 'أدخل اسم المستخدم وكلمة المرور';
+        renderLogin();
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'جارٍ الدخول…';
+      try {
+        const r = await api('/api/login', { method: 'POST', body: { username: u, password: p } });
+        state.token = r.token;
+        state.username = r.username;
+        localStorage.setItem(TOKEN_KEY, r.token);
+        localStorage.setItem(USER_KEY, r.username);
+        state.loginError = '';
+        await goList(false);
+      } catch (err) {
+        state.loginError = String((err && err.message) || err);
+        renderLogin();
+      }
+    };
+    btn.addEventListener('click', submit);
+    pass.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submit();
+    });
+    user.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') pass.focus();
+    });
+    const cs = document.getElementById('change-server');
+    if (cs) cs.addEventListener('click', () => window.HeroApp.changeServer());
+  }
+
+  /* ------------------------------ قائمة الجلسات ------------------------------ */
+
+  async function goList(push) {
+    stopPolling();
+    state.view = 'list';
+    state.current = null;
+    state.live = null;
+    state.chatId = null;
+    if (push) history.pushState({ view: 'list' }, '');
+    renderList(true);
+    try {
+      const r = await api('/api/sessions');
+      state.sessions = r.sessions || [];
+      if (state.view === 'list') renderList(false);
+    } catch (err) {
+      if (state.view === 'list') toast(String((err && err.message) || err));
+    }
+    try {
+      const me = await api('/api/me');
+      state.workspace = me.workspace || '';
+      state.runningIds = me.running || [];
+      if (state.view === 'list') renderList(false);
+    } catch (e) {
+      /* تجاهل */
+    }
+  }
+
+  function renderList(loading) {
+    const items = state.sessions || [];
+    app.innerHTML = `<div class="topbar">
+        <div class="tb-title">Hero Code<span class="tb-sub">${escapeHtml(state.username)}${state.workspace ? ' · ' + escapeHtml(state.workspace) : ''}</span></div>
+        <button class="tb-btn" type="button" id="btn-refresh" title="تحديث">⟳</button>
+        <button class="tb-btn" type="button" id="btn-logout" title="تسجيل الخروج">⏻</button>
+      </div>
+      <div class="list-view">
+        <button class="btn-primary new-chat" type="button" id="btn-new">＋ محادثة جديدة</button>
+        ${
+          loading && !items.length
+            ? '<div class="empty">جارٍ التحميل…</div>'
+            : items.length
+              ? items
+                  .map(
+                    (s) => `<div class="session-card" data-open="${escapeHtml(s.id)}" role="button" tabindex="0">
+                      <div class="sc-main">
+                        <div class="sc-title">${escapeHtml(s.title || 'جلسة جديدة')}</div>
+                        <div class="sc-meta">
+                          <span>${arTime(s.updatedAt || s.createdAt)}</span>
+                          ${state.runningIds && state.runningIds.includes(s.id) ? '<span style="color:var(--amber)">● قيد التنفيذ</span>' : ''}
+                        </div>
+                      </div>
+                      <span class="sc-count">${Number(s.count) || 0}</span>
+                      <button class="sc-del" type="button" data-del="${escapeHtml(s.id)}" title="حذف">🗑</button>
+                    </div>`
+                  )
+                  .join('')
+              : '<div class="empty">لا توجد محادثات بعد — ابدأ محادثة جديدة واطلب أي مهمة وسينفّذها Hero على كمبيوترك.</div>'
+        }
+      </div>`;
+    document.getElementById('btn-new').addEventListener('click', newSession);
+    document.getElementById('btn-refresh').addEventListener('click', () => goList(false));
+    document.getElementById('btn-logout').addEventListener('click', async () => {
+      try {
+        await api('/api/logout', { method: 'POST', body: {} });
+      } catch (e) {
+        /* تجاهل */
+      }
+      clearSession();
+      showLogin('');
+    });
+    app.querySelectorAll('[data-open]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('[data-del]')) return;
+        openSession(el.dataset.open, true);
+      });
+    });
+    app.querySelectorAll('[data-del]').forEach((el) => {
+      el.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const id = el.dataset.del;
+        if (!confirm('حذف هذه المحادثة نهائياً؟')) return;
+        try {
+          await api('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' });
+          state.sessions = state.sessions.filter((x) => x.id !== id);
+          renderList(false);
+        } catch (err) {
+          toast(String((err && err.message) || err));
+        }
+      });
+    });
+  }
+
+  async function newSession() {
+    try {
+      const r = await api('/api/sessions', { method: 'POST', body: {} });
+      const s = r.session;
+      state.sessions = [s, ...(state.sessions || [])];
+      openSession(s.id, true);
+    } catch (err) {
+      toast(String((err && err.message) || err));
+    }
+  }
+
+  /* ------------------------------ المحادثة ------------------------------ */
+
+  async function openSession(id, push) {
+    stopPolling();
+    state.view = 'chat';
+    state.chatId = id;
+    state.current = null;
+    state.live = null;
+    state.lastSig = '';
+    state.pollErrors = 0;
+    if (push) history.pushState({ view: 'chat', id }, '');
+    renderChatShell();
+    try {
+      const r = await api('/api/sessions/' + encodeURIComponent(id));
+      state.current = r.session;
+      state.live = r.live || null;
+      updateChat();
+      startPolling();
+    } catch (err) {
+      toast(String((err && err.message) || err));
+      goList(false);
+    }
+  }
+
+  function renderChatShell() {
+    app.innerHTML = `<div class="chat-view">
+      <div class="topbar">
+        <button class="tb-btn" type="button" id="btn-back" title="رجوع">→</button>
+        <div class="tb-title" id="chat-title">…<span class="tb-sub" id="chat-model"></span></div>
+        <button class="tb-btn" type="button" id="btn-refresh-chat" title="تحديث">⟳</button>
+      </div>
+      <div class="msgs" id="msgs"></div>
+      <div class="live" id="live"></div>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="اكتب مهمتك هنا…"></textarea>
+        <button class="send-btn" type="button" id="btn-send" title="إرسال">➤</button>
+      </div>
+    </div>`;
+    document.getElementById('btn-back').addEventListener('click', () => history.back());
+    document.getElementById('btn-refresh-chat').addEventListener('click', () => tick(true));
+    const input = document.getElementById('input');
+    input.addEventListener('input', () => {
+      input.style.height = 'auto';
+      input.style.height = Math.min(130, input.scrollHeight) + 'px';
+      updateComposer(false);
+    });
+    document.getElementById('btn-send').addEventListener('click', onSendOrStop);
+    document.getElementById('msgs').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-approval]');
+      if (!b || b.disabled) return;
+      respondApproval(b.dataset.approval, b.dataset.yes === '1', b);
+    });
+  }
+
+  function startPolling() {
+    stopPolling();
+    state.polling = true;
+    const loop = async () => {
+      if (!state.polling || state.view !== 'chat') return;
+      await tick(false);
+      if (state.polling && state.view === 'chat') {
+        state.pollTimer = setTimeout(loop, state.live && state.live.running ? 800 : 1500);
+      }
+    };
+    state.pollTimer = setTimeout(loop, 300);
+  }
+
+  async function tick(force) {
+    if (state.view !== 'chat' || !state.chatId) return;
+    const id = state.chatId;
+    try {
+      const r = await api('/api/sessions/' + encodeURIComponent(id));
+      if (state.view !== 'chat' || state.chatId !== id) return;
+      state.current = r.session;
+      state.live = r.live || null;
+      state.pollErrors = 0;
+      updateChat(!force);
+    } catch (err) {
+      state.pollErrors = (state.pollErrors || 0) + 1;
+      if (state.pollErrors === 1 || state.pollErrors % 8 === 0) toast(String((err && err.message) || err));
+    }
+  }
+
+  function renderMessages(session) {
+    const msgs = (session && session.messages) || [];
+    const out = [];
+    for (const m of msgs) {
+      if (!m) continue;
+      if (m.role === 'user') {
+        out.push(`<div class="msg user">${fmt(m.display || m.content || '')}</div>`);
+      } else if (m.role === 'assistant') {
+        const body = m.content ? fmt(m.content) : '';
+        if (!body) continue;
+        out.push(`<div class="msg assistant">${body}${m.model ? `<span class="model-tag">${escapeHtml(m.model)}</span>` : ''}</div>`);
+      }
+    }
+    return out.join('');
+  }
+
+  function approvalCard(a) {
+    let title = '⚠ طلب موافقة';
+    let detail = '';
+    if (a.kind === 'command') {
+      title = '⚠ طلب تنفيذ أمر على الكمبيوتر';
+      detail = '$ ' + (a.command || '') + (a.cwd && a.cwd !== '.' ? '\n# cwd: ' + a.cwd : '');
+    } else if (a.kind === 'write') {
+      title = `⚠ طلب ${a.exists ? 'إعادة كتابة' : 'إنشاء'} ملف: ${a.path || ''}`;
+      detail = a.contentPreview || '';
+    } else if (a.kind === 'edit') {
+      title = `⚠ طلب تعديل ملف: ${a.path || ''}`;
+      detail = '- ' + (a.oldString || '') + '\n+ ' + (a.newString || '');
+    } else if (a.kind === 'xlsx') {
+      title = `⚠ طلب ${a.exists ? 'إعادة كتابة' : 'إنشاء'} ملف Excel: ${a.path || ''}`;
+      detail = a.contentPreview || '';
+    } else {
+      detail = JSON.stringify(a, null, 2).slice(0, 1500);
+    }
+    if (detail.length > 2500) detail = detail.slice(0, 2500) + '\n… (مقتطع)';
+    return `<div class="approval-card">
+      <div class="ap-title">${escapeHtml(title)}</div>
+      <div class="ap-detail">${escapeHtml(detail)}</div>
+      <div class="ap-actions">
+        <button class="btn-approve" type="button" data-approval="${escapeHtml(a.id)}" data-yes="1">موافقة</button>
+        <button class="btn-reject" type="button" data-approval="${escapeHtml(a.id)}" data-yes="0">رفض</button>
+      </div>
+    </div>`;
+  }
+
+  function renderLive(live) {
+    if (!live) return '';
+    const parts = [];
+    for (const n of live.notices || []) parts.push(`<div class="notice">${escapeHtml(n)}</div>`);
+    for (const t of live.tools || []) {
+      parts.push(`<div class="tool-line ${t.status === 'done' ? 'done' : ''}"><span class="dot"></span><span>${escapeHtml(toolLabel(t.name))}${
+        t.status === 'done' ? ' — تم' : '…'
+      }</span></div>`);
+    }
+    for (const s of live.steps || []) {
+      if (s && s.role === 'assistant' && s.content) {
+        parts.push(`<div class="msg assistant">${fmt(s.content)}${s.model ? `<span class="model-tag">${escapeHtml(s.model)}</span>` : ''}</div>`);
+      }
+    }
+    if (live.reasoning) parts.push(`<div class="reasoning">${escapeHtml(live.reasoning.slice(-800))}</div>`);
+    if (live.text) parts.push(`<div class="bubble-live cursor-blink">${fmt(live.text)}</div>`);
+    if (live.approval) parts.push(approvalCard(live.approval));
+    for (const e of live.errors || []) parts.push(`<div class="live-err">${escapeHtml(e)}</div>`);
+    if (live.running && !live.text && !live.approval) {
+      parts.push(`<div class="typing">${live.activeModel && live.activeModel.name ? escapeHtml(live.activeModel.name) + ' يعمل' : 'جارٍ التفكير'}…</div>`);
+    }
+    return parts.join('');
+  }
+
+  function updateChat(skipIfSame) {
+    if (state.view !== 'chat' || !state.chatId) return;
+    const session = state.current;
+    const live = state.live;
+    const running = Boolean(live && live.running);
+    const titleEl = document.getElementById('chat-title');
+    const modelEl = document.getElementById('chat-model');
+    if (titleEl && session) {
+      titleEl.firstChild.nodeValue = session.title || 'جلسة جديدة';
+    }
+    if (modelEl) {
+      const modelName = (live && live.activeModel && live.activeModel.name) || (session && session.model) || '';
+      modelEl.textContent = modelName ? String(modelName).replace(/^[^:]+::/, '') : '';
+    }
+    const msgsEl = document.getElementById('msgs');
+    const liveEl = document.getElementById('live');
+    if (!msgsEl || !liveEl) return;
+    const sig = JSON.stringify([session ? session.messages : null, live]);
+    if (skipIfSame && sig === state.lastSig) {
+      updateComposer(running);
+      return;
+    }
+    state.lastSig = sig;
+    const msgsHtml = renderMessages(session);
+    const liveHtml = renderLive(live);
+    const nearBottom = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 120 || state.userScrolled !== true;
+    msgsEl.innerHTML =
+      msgsHtml + (liveHtml ? `<div class="live" style="padding:0">${liveHtml}</div>` : '') || '<div class="empty">اكتب مهمتك وسينفّذها Hero على كمبيوترك.</div>';
+    liveEl.innerHTML = '';
+    if (nearBottom) msgsEl.scrollTop = msgsEl.scrollHeight;
+    updateComposer(running);
+  }
+
+  function updateComposer(running) {
+    const btn = document.getElementById('btn-send');
+    const input = document.getElementById('input');
+    if (!btn || !input) return;
+    if (running || (state.live && state.live.running)) {
+      btn.classList.add('stop');
+      btn.textContent = '■';
+      btn.title = 'إيقاف';
+      btn.disabled = false;
+      input.disabled = true;
+    } else {
+      btn.classList.remove('stop');
+      btn.textContent = '➤';
+      btn.title = 'إرسال';
+      btn.disabled = state.sending || !input.value.trim();
+      input.disabled = false;
+    }
+  }
+
+  async function onSendOrStop() {
+    const live = state.live;
+    if (live && live.running) {
+      try {
+        await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/stop', { method: 'POST', body: {} });
+        toast('جارٍ إيقاف الطلب…');
+        setTimeout(() => tick(false), 600);
+      } catch (err) {
+        toast(String((err && err.message) || err));
+      }
+      return;
+    }
+    const input = document.getElementById('input');
+    const text = (input && input.value.trim()) || '';
+    if (!text || state.sending) return;
+    if (!state.chatId) return;
+    state.sending = true;
+    updateComposer(false);
+    try {
+      await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/chat', { method: 'POST', body: { text } });
+      input.value = '';
+      input.style.height = 'auto';
+      state.sending = false;
+      state.lastSig = '';
+      // إظهار رسالة المستخدم فوراً حتى قبل وصول الرد
+      if (state.current) {
+        state.current.messages = (state.current.messages || []).concat([{ role: 'user', content: text, display: text }]);
+        if (!state.current.title || state.current.title === 'جلسة جديدة') state.current.title = text.slice(0, 46);
+      }
+      updateChat(true);
+      tick(false);
+      if (state.polling) {
+        clearTimeout(state.pollTimer);
+        state.pollTimer = setTimeout(async function loop() {
+          if (!state.polling || state.view !== 'chat') return;
+          await tick(false);
+          if (state.polling && state.view === 'chat') state.pollTimer = setTimeout(loop, state.live && state.live.running ? 800 : 1500);
+        }, 350);
+      }
+    } catch (err) {
+      state.sending = false;
+      updateComposer(false);
+      toast(String((err && err.message) || err));
+      if (state.current) {
+        // إزالة الرسالة المتفائلة إن فشل الإرسال
+      }
+    }
+  }
+
+  async function respondApproval(approvalId, approved, btnEl) {
+    const card = btnEl.closest('.approval-card');
+    if (card) card.querySelectorAll('button').forEach((b) => (b.disabled = true));
+    try {
+      await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/approval', {
+        method: 'POST',
+        body: { approvalId, approved },
+      });
+      toast(approved ? 'تمت الموافقة' : 'تم الرفض');
+    } catch (err) {
+      toast(String((err && err.message) || err));
+    }
+    state.lastSig = '';
+    tick(false);
+  }
+
+  /* ------------------------------ البدء ------------------------------ */
+
+  window.addEventListener('popstate', () => {
+    if (state.view === 'chat') goList(false);
+  });
+
+  (async function init() {
+    history.replaceState({ view: 'list' }, '');
+    if (!state.token) {
+      showLogin('');
+      return;
+    }
+    await goList(false);
+  })();
+})();

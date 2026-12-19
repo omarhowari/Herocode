@@ -1,0 +1,701 @@
+/* خادم الهاتف (التحكم عن بُعد): حساب واحد + جلسات مشتركة مع سطح المكتب.
+   يعمل على 127.0.0.1 فقط ويُعرَض للإنترنت عبر نفق Cloudflare، والتنفيذ يبقى على هذا الكمبيوتر. */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+const PORT = 31417;
+const MAX_BODY = 1024 * 1024;
+const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MOBILE_DIR = path.join(__dirname, '..', 'mobile');
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+
+function sha256(s) {
+  return crypto.createHash('sha256').update(String(s)).digest('hex');
+}
+
+function scryptHash(password, saltHex) {
+  return crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+}
+
+function safeEqualHex(a, b) {
+  const ba = Buffer.from(String(a || ''), 'hex');
+  const bb = Buffer.from(String(b || ''), 'hex');
+  if (!ba.length || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function findCloudflared() {
+  const cands = [
+    process.env.HERO_CLOUDFLARED,
+    process.resourcesPath ? path.join(process.resourcesPath, 'cloudflared.exe') : null,
+    path.join(__dirname, '..', '..', 'bin', 'cloudflared.exe'),
+    path.join(path.dirname(process.execPath), 'cloudflared.exe'),
+  ].filter(Boolean);
+  for (const c of cands) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {
+      /* تجاهل */
+    }
+  }
+  return null;
+}
+
+function trimText(s, max) {
+  const str = String(s || '');
+  return str.length > max ? str.slice(0, max) + '\n… (مقتطع)' : str;
+}
+
+function sanitizeStep(m) {
+  if (!m || typeof m !== 'object') return m;
+  if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: trimText(m.content, 1200) };
+  const out = { role: m.role || 'assistant', content: trimText(m.content, 24000) };
+  if (m.reasoning) out.reasoning = trimText(m.reasoning, 4000);
+  if (m.model) out.model = m.model;
+  if (Array.isArray(m.tool_calls)) out.tool_calls = m.tool_calls.map((tc) => ({ id: tc.id, function: { name: String((tc.function && tc.function.name) || '') } }));
+  return out;
+}
+
+function newLive() {
+  return {
+    running: true,
+    startedAt: Date.now(),
+    text: '',
+    reasoning: '',
+    steps: [],
+    tools: {},
+    approval: null,
+    resolved: [],
+    notices: [],
+    errors: [],
+    activeModel: null,
+    taskKind: null,
+    done: null,
+  };
+}
+
+function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning }) {
+  const accountFile = path.join(dataDir, 'remote-account.json');
+  const infoFile = path.join(dataDir, 'remote-info.json');
+  const failLock = { count: 0, until: 0 };
+  const live = new Map();
+  let server = null;
+  let serverError = '';
+  const tunnel = { proc: null, url: '', status: 'off', error: '', stopping: false, timer: null };
+
+  /* ----------------------------- الحساب ----------------------------- */
+
+  function readAccount() {
+    try {
+      const acc = JSON.parse(fs.readFileSync(accountFile, 'utf8'));
+      if (!acc || !acc.username || !acc.salt || !acc.hash) return null;
+      if (!Array.isArray(acc.tokens)) acc.tokens = [];
+      return acc;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeAccount(acc) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(accountFile, JSON.stringify(acc, null, 2), { encoding: 'utf8', mode: 0o600 });
+  }
+
+  function setupAccount(username, password) {
+    const u = String(username || '').trim();
+    const p = String(password || '');
+    if (u.length < 2 || u.length > 32) throw new Error('اسم المستخدم يجب أن يكون بين حرفين و32 حرفاً');
+    if (p.length < 6) throw new Error('كلمة المرور يجب أن تكون 6 أحرف على الأقل');
+    if (p.length > 128) throw new Error('كلمة المرور طويلة جداً');
+    const prev = readAccount();
+    const salt = crypto.randomBytes(16).toString('hex');
+    writeAccount({
+      username: u,
+      salt,
+      hash: scryptHash(p, salt),
+      createdAt: prev ? prev.createdAt : Date.now(),
+      updatedAt: Date.now(),
+      tokens: [],
+    });
+    failLock.count = 0;
+    failLock.until = 0;
+    if (!tunnel.proc) startTunnel();
+    return status();
+  }
+
+  function logoutAll() {
+    const acc = readAccount();
+    if (!acc) return status();
+    acc.tokens = [];
+    writeAccount(acc);
+    return status();
+  }
+
+  function login(username, password) {
+    const acc = readAccount();
+    if (!acc) return { error: 'لم يُنشأ حساب بعد على الكمبيوتر — أنشئه من Hero Code ← الإعدادات ← الهاتف', code: 400 };
+    const now = Date.now();
+    if (failLock.until > now) return { error: 'محاولات كثيرة غير صحيحة — حاول بعد 5 دقائق', code: 429 };
+    const okUser = String(username || '').trim().toLowerCase() === acc.username.toLowerCase();
+    const okPass = safeEqualHex(scryptHash(String(password || ''), acc.salt), acc.hash);
+    if (!okUser || !okPass) {
+      failLock.count++;
+      if (failLock.count >= 8) {
+        failLock.until = now + 5 * 60 * 1000;
+        failLock.count = 0;
+      }
+      return { error: 'اسم المستخدم أو كلمة المرور غير صحيحة', code: 401 };
+    }
+    failLock.count = 0;
+    const token = crypto.randomBytes(32).toString('hex');
+    acc.tokens = acc.tokens.filter((t) => t.expiresAt > now);
+    acc.tokens.push({ hash: sha256(token), createdAt: now, expiresAt: now + TOKEN_TTL_MS });
+    if (acc.tokens.length > 20) acc.tokens = acc.tokens.slice(-20);
+    writeAccount(acc);
+    return { token, username: acc.username };
+  }
+
+  function checkAuth(req) {
+    const h = String(req.headers.authorization || '');
+    const m = h.match(/^Bearer\s+([a-f0-9]{64})$/i);
+    if (!m) return null;
+    const acc = readAccount();
+    if (!acc) return null;
+    const hash = sha256(m[1].toLowerCase());
+    const now = Date.now();
+    return acc.tokens.some((t) => t.hash === hash && t.expiresAt > now) ? acc : null;
+  }
+
+  /* --------------------------- حالة التنفيذ الحية --------------------------- */
+
+  function getOrCreateLive(sessionId) {
+    let l = live.get(sessionId);
+    if (!l) {
+      l = newLive();
+      live.set(sessionId, l);
+    }
+    return l;
+  }
+
+  function broadcast(ev) {
+    if (!ev || !ev.sessionId || !ev.type) return;
+    const t = ev.type;
+    if (!live.has(ev.sessionId)) {
+      if (t === 'approval-resolved') return;
+      live.set(ev.sessionId, newLive());
+    }
+    const l = live.get(ev.sessionId);
+    switch (t) {
+      case 'text-delta':
+        l.text += ev.delta || '';
+        break;
+      case 'reasoning-delta':
+        l.reasoning += ev.delta || '';
+        break;
+      case 'assistant-complete':
+        l.steps.push(sanitizeStep(ev.message));
+        l.text = '';
+        l.reasoning = '';
+        break;
+      case 'tool-start':
+        if (ev.call && ev.call.id) {
+          l.tools[ev.call.id] = {
+            id: ev.call.id,
+            name: String(ev.call.name || ''),
+            arguments: trimText(ev.call.arguments, 1500),
+            status: 'running',
+          };
+        }
+        break;
+      case 'tool-complete': {
+        const msg = ev.message || {};
+        if (msg.tool_call_id && l.tools[msg.tool_call_id]) l.tools[msg.tool_call_id].status = 'done';
+        l.steps.push(sanitizeStep(msg));
+        break;
+      }
+      case 'approval-request':
+        l.approval = ev.approval || null;
+        break;
+      case 'approval-resolved': {
+        if (l.approval && l.approval.id === ev.approvalId) {
+          l.resolved.push({ tcId: l.approval.toolCallId, approved: Boolean(ev.approved) });
+          l.approval = null;
+        }
+        break;
+      }
+      case 'model-use':
+        l.activeModel = ev.model || null;
+        break;
+      case 'model-switch':
+        l.text = '';
+        l.reasoning = '';
+        l.activeModel = {
+          key: ev.to && ev.to.key,
+          name: (ev.to && (ev.to.name || ev.to.key)) || '',
+          providerName: (ev.to && ev.to.providerName) || '',
+        };
+        l.notices.push(`توقّف «${(ev.from && ev.from.name) || 'النموذج'}» — تبديل تلقائي إلى «${l.activeModel.name}»`);
+        break;
+      case 'notice':
+        l.notices.push(String(ev.notice || ''));
+        break;
+      case 'error':
+        l.errors.push(String(ev.error || ''));
+        break;
+      case 'task-route':
+        l.taskKind = ev.task || null;
+        break;
+      default:
+        break;
+    }
+  }
+
+  function runDone(sessionId, result) {
+    const l = live.get(sessionId);
+    if (!l) return;
+    l.running = false;
+    l.text = '';
+    l.reasoning = '';
+    l.approval = null;
+    l.steps = [];
+    l.tools = {};
+    l.done = {
+      stopReason: (result && result.stopReason) || 'complete',
+      at: Date.now(),
+      model: result && result.model ? { key: result.model.key, name: result.model.name } : null,
+    };
+  }
+
+  function snapshot(sessionId) {
+    const l = live.get(sessionId);
+    if (!l) return null;
+    return {
+      running: l.running,
+      startedAt: l.startedAt,
+      text: l.text,
+      reasoning: l.reasoning,
+      steps: l.steps,
+      tools: Object.values(l.tools),
+      approval: l.approval,
+      resolved: l.resolved,
+      notices: l.notices,
+      errors: l.errors,
+      activeModel: l.activeModel,
+      taskKind: l.taskKind,
+      done: l.done,
+    };
+  }
+
+  /* ------------------------------- النفق ------------------------------- */
+
+  function writeInfo() {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(
+        infoFile,
+        JSON.stringify({ url: tunnel.url, status: tunnel.status, error: tunnel.error, updatedAt: Date.now() }, null, 2),
+        'utf8'
+      );
+    } catch {
+      /* معلومات اختيارية */
+    }
+  }
+
+  function scheduleTunnelRestart() {
+    clearTimeout(tunnel.timer);
+    tunnel.timer = setTimeout(() => {
+      tunnel.timer = null;
+      if (readAccount()) startTunnel();
+    }, 6000);
+  }
+
+  function startTunnel() {
+    if (tunnel.proc) return;
+    if (!server || !server.listening) return;
+    if (process.env.HERO_NO_TUNNEL === '1') {
+      tunnel.status = 'off';
+      return;
+    }
+    const exe = findCloudflared();
+    if (!exe) {
+      tunnel.status = 'missing-binary';
+      tunnel.error = 'ملف cloudflared.exe غير موجود — ثبّت نسخة أحدث من Hero Code';
+      writeInfo();
+      return;
+    }
+    tunnel.status = 'starting';
+    tunnel.url = '';
+    tunnel.error = '';
+    writeInfo();
+    let proc;
+    try {
+      proc = spawn(exe, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${actualPort}`], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      tunnel.status = 'error';
+      tunnel.error = String((err && err.message) || err);
+      writeInfo();
+      scheduleTunnelRestart();
+      return;
+    }
+    tunnel.proc = proc;
+    let buf = '';
+    const onData = (d) => {
+      buf = (buf + d.toString('utf8')).slice(-12000);
+      const m = buf.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+      if (m && m[0] !== tunnel.url) {
+        tunnel.url = m[0];
+        tunnel.status = 'online';
+        tunnel.error = '';
+        writeInfo();
+      }
+    };
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    proc.on('error', (err) => {
+      tunnel.error = String((err && err.message) || err);
+    });
+    proc.on('exit', () => {
+      if (tunnel.proc === proc) tunnel.proc = null;
+      if (tunnel.stopping) return;
+      tunnel.status = 'restarting';
+      tunnel.url = '';
+      writeInfo();
+      scheduleTunnelRestart();
+    });
+  }
+
+  function stopTunnel() {
+    tunnel.stopping = true;
+    clearTimeout(tunnel.timer);
+    tunnel.timer = null;
+    if (tunnel.proc) {
+      try {
+        tunnel.proc.kill();
+      } catch {
+        /* تجاهل */
+      }
+      tunnel.proc = null;
+    }
+    tunnel.stopping = false;
+    tunnel.status = 'off';
+    tunnel.url = '';
+  }
+
+  function restartTunnel() {
+    stopTunnel();
+    if (!readAccount()) return status();
+    writeInfo();
+    startTunnel();
+    return status();
+  }
+
+  /* ----------------------------- HTTP helpers ----------------------------- */
+
+  function json(res, code, obj) {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    res.writeHead(code, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': body.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(body);
+  }
+
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      let size = 0;
+      const chunks = [];
+      req.on('data', (c) => {
+        size += c.length;
+        if (size > MAX_BODY) {
+          reject(Object.assign(new Error('too-large'), { statusCode: 413 }));
+          req.destroy();
+        } else {
+          chunks.push(c);
+        }
+      });
+      req.on('end', () => {
+        if (!chunks.length) return resolve({});
+        try {
+          const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          resolve(v && typeof v === 'object' ? v : {});
+        } catch {
+          reject(Object.assign(new Error('bad-json'), { statusCode: 400 }));
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+
+  function serveMobileFile(res, name, type) {
+    let data;
+    try {
+      data = fs.readFileSync(path.join(MOBILE_DIR, name));
+    } catch {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('غير موجود');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': type,
+      'Content-Length': data.length,
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy':
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    });
+    res.end(data);
+  }
+
+  /* ------------------------------ المسارات ------------------------------ */
+
+  async function runChatRemote(sessionId, history, modelKey, workspace) {
+    try {
+      const result = await startRun({ sessionId, history, modelKey, workspace });
+      const session = store.getSession(sessionId);
+      if (session) {
+        session.messages = result && Array.isArray(result.messages) ? result.messages : history;
+        if (result && result.model && result.model.key) session.model = result.model.key;
+        session.updatedAt = Date.now();
+        store.saveSession(session);
+      }
+      runDone(sessionId, result);
+    } catch (err) {
+      const l = live.get(sessionId);
+      if (l) {
+        l.running = false;
+        l.text = '';
+        l.reasoning = '';
+        l.approval = null;
+        l.errors.push(String((err && err.message) || err));
+        l.done = { stopReason: 'error', at: Date.now(), model: null };
+      }
+    }
+  }
+
+  async function route(req, res) {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const p = u.pathname;
+    const method = req.method || 'GET';
+
+    if (method === 'GET' && (p === '/' || p === '/m' || p === '/m/')) {
+      if (p === '/') {
+        res.writeHead(302, { Location: '/m' });
+        res.end();
+        return;
+      }
+      serveMobileFile(res, 'index.html', 'text/html; charset=utf-8');
+      return;
+    }
+    if (method === 'GET' && p === '/m/app.js') return serveMobileFile(res, 'app.js', 'application/javascript; charset=utf-8');
+    if (method === 'GET' && p === '/m/style.css') return serveMobileFile(res, 'style.css', 'text/css; charset=utf-8');
+
+    if (p === '/api/ping' && method === 'GET') {
+      return json(res, 200, { app: 'hero-code', ok: true, version, needsSetup: !readAccount() });
+    }
+
+    if (p === '/api/login' && method === 'POST') {
+      const body = await readBody(req);
+      const r = login(body.username, body.password);
+      if (r.error) return json(res, r.code || 400, { error: r.error });
+      return json(res, 200, { token: r.token, username: r.username, version });
+    }
+
+    const acc = checkAuth(req);
+    if (!acc) return json(res, 401, { error: 'انتهت الجلسة — سجّل الدخول من جديد' });
+
+    if (p === '/api/logout' && method === 'POST') {
+      const h = String(req.headers.authorization || '');
+      const m = h.match(/^Bearer\s+([a-f0-9]{64})$/i);
+      if (m) {
+        const hash = sha256(m[1].toLowerCase());
+        const fresh = readAccount();
+        if (fresh) {
+          fresh.tokens = fresh.tokens.filter((t) => t.hash !== hash);
+          writeAccount(fresh);
+        }
+      }
+      return json(res, 200, { ok: true });
+    }
+
+    if (p === '/api/me' && method === 'GET') {
+      const settings = store.getSettings();
+      return json(res, 200, {
+        username: acc.username,
+        version,
+        workspace: settings.workspace ? path.basename(settings.workspace) : '',
+        running: [...live.entries()].filter(([, l]) => l.running).map(([id]) => id),
+      });
+    }
+
+    if (p === '/api/status' && method === 'GET') return json(res, 200, status());
+
+    if (p === '/api/sessions' && method === 'GET') return json(res, 200, { sessions: store.listSessions() });
+
+    if (p === '/api/sessions' && method === 'POST') {
+      const body = await readBody(req);
+      const now = Date.now();
+      const id = `s-${now.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      const title = String(body.title || 'جلسة جديدة').slice(0, 60) || 'جلسة جديدة';
+      const session = store.saveSession({ id, title, createdAt: now, updatedAt: now, model: null, workspace: store.getSettings().workspace || null, messages: [] });
+      return json(res, 200, { session });
+    }
+
+    const m = p.match(/^\/api\/sessions\/([A-Za-z0-9_-]+)(?:\/(chat|stop|approval))?$/);
+    if (m) {
+      const sid = m[1];
+      const action = m[2] || '';
+      if (!SESSION_ID_RE.test(sid)) return json(res, 400, { error: 'معرّف جلسة غير صالح' });
+
+      if (!action && method === 'GET') {
+        const session = store.getSession(sid);
+        if (!session) return json(res, 404, { error: 'الجلسة غير موجودة' });
+        return json(res, 200, { session, live: snapshot(sid) });
+      }
+
+      if (!action && method === 'DELETE') {
+        try {
+          stopRun(sid);
+        } catch {
+          /* تجاهل */
+        }
+        live.delete(sid);
+        store.deleteSession(sid);
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === 'chat' && method === 'POST') {
+        const body = await readBody(req);
+        const text = String(body.text || '').trim();
+        if (!text) return json(res, 400, { error: 'الرسالة فارغة' });
+        if (text.length > 20000) return json(res, 400, { error: 'الطلب طويل جداً (الحد 20000 حرف)' });
+        const cur = live.get(sid);
+        if ((cur && cur.running) || (typeof isRunning === 'function' && isRunning(sid))) {
+          return json(res, 409, { error: 'هناك طلب قيد التنفيذ بالفعل في هذه الجلسة' });
+        }
+        const session = store.getSession(sid);
+        if (!session) return json(res, 404, { error: 'الجلسة غير موجودة' });
+        const settings = store.getSettings();
+        if (!Array.isArray(session.messages)) session.messages = [];
+        if (!session.title || session.title === 'جلسة جديدة') session.title = text.slice(0, 46).replace(/\s+/g, ' ');
+        session.updatedAt = Date.now();
+        session.messages.push({ role: 'user', content: text, display: text, files: [] });
+        store.saveSession(session);
+        live.set(sid, newLive());
+        const history = session.messages.slice();
+        const modelKey = body.modelKey || session.model || settings.model || null;
+        const workspace = session.workspace || settings.workspace || null;
+        json(res, 202, { ok: true });
+        runChatRemote(sid, history, modelKey, workspace);
+        return;
+      }
+
+      if (action === 'stop' && method === 'POST') {
+        try {
+          stopRun(sid);
+        } catch {
+          /* تجاهل */
+        }
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === 'approval' && method === 'POST') {
+        const body = await readBody(req);
+        const approvalId = String(body.approvalId || '');
+        if (!approvalId) return json(res, 400, { error: 'طلب غير صالح' });
+        let ok = false;
+        try {
+          ok = Boolean(resolveApproval(approvalId, Boolean(body.approved)));
+        } catch {
+          ok = false;
+        }
+        if (ok) broadcast({ type: 'approval-resolved', sessionId: sid, approvalId, approved: Boolean(body.approved) });
+        return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'انتهت صلاحية طلب الموافقة' });
+      }
+    }
+
+    return json(res, 404, { error: 'غير موجود' });
+  }
+
+  /* ------------------------------- التشغيل ------------------------------- */
+
+  let actualPort = PORT;
+
+  function start() {
+    return new Promise((resolve) => {
+      if (server) return resolve(true);
+      server = http.createServer((req, res) => {
+        route(req, res).catch((err) => {
+          const code = (err && err.statusCode) || 500;
+          try {
+            if (!res.headersSent) json(res, code, { error: code === 413 ? 'الطلب كبير جداً' : code === 400 ? 'طلب غير صالح' : 'خطأ داخلي' });
+            else res.end();
+          } catch {
+            /* تجاهل */
+          }
+        });
+      });
+      server.on('error', (err) => {
+        serverError = String((err && err.message) || err);
+        resolve(false);
+      });
+      server.listen(PORT, '127.0.0.1', () => {
+        actualPort = server.address().port;
+        serverError = '';
+        if (readAccount()) startTunnel();
+        resolve(true);
+      });
+    });
+  }
+
+  function stop() {
+    stopTunnel();
+    if (server) {
+      try {
+        server.close();
+      } catch {
+        /* تجاهل */
+      }
+      server = null;
+    }
+  }
+
+  function status() {
+    const acc = readAccount();
+    const now = Date.now();
+    return {
+      configured: Boolean(acc),
+      username: acc ? acc.username : '',
+      devices: acc ? acc.tokens.filter((t) => t.expiresAt > now).length : 0,
+      port: actualPort,
+      serverRunning: Boolean(server && server.listening),
+      serverError,
+      tunnel: { status: tunnel.status, url: tunnel.url, error: tunnel.error },
+      cloudflaredFound: Boolean(findCloudflared()),
+      version,
+    };
+  }
+
+  return {
+    start,
+    stop,
+    status,
+    setupAccount,
+    logoutAll,
+    restartTunnel,
+    broadcast,
+    runDone,
+    getOrCreateLive,
+  };
+}
+
+module.exports = { createRemote, PORT, findCloudflared };

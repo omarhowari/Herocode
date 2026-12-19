@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:"
+    />
+    <title>Hero Code</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="titlebar">
+      <div class="tb-brand">
+        <svg class="logo-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="29" height="29" rx="7" fill="#002623" stroke="#b9a779" stroke-opacity=".55" stroke-width="1" />
+          <path d="M11.6 9.4 L6.4 16 L11.6 22.6 M20.4 9.4 L25.6 16 L20.4 22.6" fill="none" stroke="#b9a779" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          <polygon points="16,12.6 16.88,14.79 19.23,14.95 17.43,16.46 18,18.75 16,17.5 14,18.75 14.57,16.46 12.77,14.95 15.12,14.79" fill="#ce1126" />
+        </svg>
+        <span class="tb-name">hero code</span>
+        <span class="tb-ver" id="tb-version"></span>
+      </div>
+      <div class="tb-title" id="tb-title"></div>
+    </header>
+
+    <div class="app">
+      <aside class="sidebar">
+        <div class="side-head">
+          <button id="btn-new-session" class="btn-new" type="button">
+            <span class="plus">+</span>
+            <span>جلسة جديدة</span>
+          </button>
+        </div>
+
+        <div class="workspace-card" id="workspace-card"></div>
+
+        <div class="side-label">الجلسات</div>
+        <div class="sessions" id="sessions-list"></div>
+
+        <div class="side-foot">
+          <button id="btn-models" class="side-btn" type="button">
+            <span>النماذج</span>
+            <span class="pill-count" id="models-count">…</span>
+          </button>
+          <button id="btn-settings" class="side-btn" type="button">
+            <span>الإعدادات</span>
+            <span class="side-btn-ic">⚙</span>
+          </button>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="chat-header">
+          <button id="btn-model-picker" class="model-pill" type="button" title="اختيار النموذج"></button>
+          <div class="spacer"></div>
+          <label class="switch-chip" title="يحلّل الوكيل طلبك ويختار أنسب نموذج مجاني جاهز، ويبدّل تلقائياً إذا انتهى الحد">
+            <input type="checkbox" id="toggle-auto-model" />
+            <span>تلقائي حسب المهمة</span>
+          </label>
+          <label class="switch-chip" title="عند التفعيل تُطبَّق تعديلات الملفات مباشرة دون طلب موافقة (أوامر الطرفية تبقى تحتاج موافقة)">
+            <input type="checkbox" id="toggle-auto-edits" />
+            <span>موافقة تلقائية للتعديلات</span>
+          </label>
+          <button id="btn-update" class="upd-btn" type="button" title="التحقق من التحديثات"></button>
+          <button id="btn-refresh" class="icon-btn" type="button" title="تحديث قائمة النماذج المجانية">⟳</button>
+        </header>
+
+        <section id="chat" class="chat">
+          <div class="chat-inner" id="chat-inner"></div>
+        </section>
+
+        <footer class="composer-wrap">
+          <div class="composer" id="composer">
+            <div class="attach-bar" id="attach-bar" hidden></div>
+            <textarea
+              id="input"
+              rows="1"
+              placeholder="اكتب طلبك أو تحدّث بالميكروفون… مثال: افحص المشروع، أو أرفق صورة فاتورة وحوّلها إلى Excel"
+              spellcheck="false"
+            ></textarea>
+            <div class="rec-bar" id="rec-bar" hidden>
+              <span class="rec-dot" id="rec-dot"></span>
+              <span class="rec-time" id="rec-time"></span>
+              <span id="rec-text">جارٍ الاستماع…</span>
+              <button class="link-btn" type="button" id="btn-rec-cancel">إلغاء</button>
+            </div>
+            <div class="composer-bar">
+              <button id="btn-tier" class="chip-btn tier-btn" type="button"></button>
+              <button id="btn-composer-model" class="chip-btn" type="button" title="تغيير النموذج"></button>
+              <span class="composer-hint">Enter للإرسال · Shift+Enter لسطر جديد · Ctrl+M للصوت</span>
+              <button id="btn-attach" class="mic-btn" type="button" title="إرفاق ملفات أو صور (أو اسحبها إلى هنا)"></button>
+              <button id="btn-mic" class="mic-btn" type="button" title="تحدث بالصوت (Ctrl+M)"></button>
+              <button id="btn-send" class="send-btn" type="button" title="إرسال"></button>
+            </div>
+          </div>
+          <div class="composer-foot">اختيار النموذج وتبديله يتم تلقائياً حسب المهمة · نماذج مجانية بدون بطاقة · المفاتيح تبقى على جهازك</div>
+        </footer>
+      </main>
+    </div>
+
+    <div id="modal-root"></div>
+    <div id="toasts" class="toasts"></div>
+
+    <script src="vendor/marked.umd.js"></script>
+    <script src="vendor/purify.min.js"></script>
+    <script src="vendor/highlight.bundle.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

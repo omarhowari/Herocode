@@ -1,0 +1,9 @@
+node_modules/
+release/
+release-tmp*/
+.installer/
+.smoke/
+dist/
+android/build/
+bin/cloudflared.exe
+*.log
