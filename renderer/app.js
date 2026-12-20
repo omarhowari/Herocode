@@ -19,7 +19,8 @@
     modelFilter: 'all',
     openTools: new Map(),
     banner: null,
-    liveRaf: 0,
+    liveTimer: 0,
+    liveAt: 0,
     attachments: [],
     update: null,
     updateBusy: false,
@@ -522,16 +523,19 @@
       html += `<div class="typing-row"><span class="dots"><span></span><span></span><span></span></span><span>${escapeHtml(currentActivity())}</span></div>`;
     }
     stream.innerHTML = html;
-    enhanceCode(stream);
+    // لا نبرز الكود أثناء البثّ — يتم ذلك مرة واحدة عند اكتمال الرسالة
   }
 
   function scheduleLive() {
-    if (state.liveRaf) return;
-    state.liveRaf = requestAnimationFrame(() => {
-      state.liveRaf = 0;
+    if (state.liveTimer) return;
+    const now = performance.now();
+    const wait = Math.max(0, 90 - (now - (state.liveAt || 0)));
+    state.liveTimer = setTimeout(() => {
+      state.liveTimer = 0;
+      state.liveAt = performance.now();
       updateLiveDom();
       if (nearBottom()) scrollToBottom(true);
-    });
+    }, wait);
   }
 
   function renderMessages() {

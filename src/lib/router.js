@@ -116,8 +116,9 @@ function scoreModel(m, p, task, preferredKey, tier) {
 
   if (m.provider === 'freellmapi') {
     const id = String(m.id || '');
-    if (id === 'auto') s += task.kind === 'chat' ? 14 : 4;
-    else if (id === 'fusion' || id === 'free-router' || id === 'kilo-auto') s += task.kind === 'chat' ? 9 : 2;
+    // موجّهات البوابة الموثوقة أولاً: هي التي تبدّل المزوّدين داخلياً عند نفاد الحد
+    if (id === 'auto') s += 20;
+    else if (id === 'kilo-auto') s += 18;
     else if (STRONG_RE.test(id)) s += 7;
     if (NOISE_RE.test(id)) s -= 40;
     if (/coder|codestral/i.test(id) && task.kind === 'code') s += 4;

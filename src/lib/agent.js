@@ -125,8 +125,16 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, signal, hea
     body.tool_choice = 'auto';
   }
   let res;
+  const localBase = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(String(baseUrl || ''));
+  const headerMs = localBase ? 12000 : 45000;
+  const idleMs = localBase ? 22000 : 60000;
   const headerCtrl = new AbortController();
-  const headerTimer = setTimeout(() => headerCtrl.abort(), 60000);
+  const headerTimer = setTimeout(() => headerCtrl.abort(), headerMs);
+  const timeoutError = (what) => {
+    const e = new Error(`انتهت مهلة ${what} بالمزوّد (${url})`);
+    e.status = 504;
+    return e;
+  };
   const fetchSignal =
     signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, headerCtrl.signal]) : signal || headerCtrl.signal;
   try {
@@ -145,15 +153,9 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, signal, hea
   } catch (err) {
     if ((signal && signal.aborted) || err.name === 'AbortError') {
       if (signal && signal.aborted) throw err;
-      const e = new Error(`انتهت مهلة الاتصال بالمزوّد (${url})`);
-      e.status = 504;
-      throw e;
+      throw timeoutError('الاتصال');
     }
-    if (headerCtrl.signal.aborted) {
-      const e = new Error(`انتهت مهلة الاتصال بالمزوّد (${url})`);
-      e.status = 504;
-      throw e;
-    }
+    if (headerCtrl.signal.aborted) throw timeoutError('الاتصال');
     const e = new Error(`تعذّر الاتصال بالمزوّد (${url}): ${err.message}`);
     e.status = 0;
     throw e;
@@ -167,6 +169,16 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, signal, hea
     e.status = res.status;
     throw e;
   }
+
+  let idleTimer = null;
+  let idleTimedOut = false;
+  const armIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      idleTimedOut = true;
+      headerCtrl.abort();
+    }, idleMs);
+  };
 
   let content = '';
   let reasoning = '';
@@ -196,50 +208,60 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, signal, hea
   };
 
   const ctype = (res.headers.get('content-type') || '').toLowerCase();
-  if (ctype.includes('application/json') && !ctype.includes('event-stream')) {
-    const j = await res.json();
-    if (j.error) {
-      const e = new Error(extractErrorMessage(JSON.stringify(j), 500));
-      e.status = 500;
-      throw e;
-    }
-    const msg = (j.choices && j.choices[0] && (j.choices[0].message || j.choices[0].delta)) || {};
-    handleDelta(msg, true);
-  } else {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buf = '';
-    const processLine = (line) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) return;
-      const data = trimmed.slice(5).trim();
-      if (!data || data === '[DONE]') return;
-      let j;
-      try {
-        j = JSON.parse(data);
-      } catch {
-        return;
-      }
+  try {
+    if (ctype.includes('application/json') && !ctype.includes('event-stream')) {
+      armIdle();
+      const j = await res.json();
       if (j.error) {
         const e = new Error(extractErrorMessage(JSON.stringify(j), 500));
         e.status = 500;
         throw e;
       }
-      const choice = j.choices && j.choices[0];
-      if (!choice) return;
-      const delta = choice.delta || choice.message;
-      if (delta) handleDelta(delta);
-    };
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split(/\r?\n/);
-      buf = lines.pop() || '';
-      for (const line of lines) processLine(line);
+      const msg = (j.choices && j.choices[0] && (j.choices[0].message || j.choices[0].delta)) || {};
+      handleDelta(msg, true);
+    } else {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      const processLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        let j;
+        try {
+          j = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (j.error) {
+          const e = new Error(extractErrorMessage(JSON.stringify(j), 500));
+          e.status = 500;
+          throw e;
+        }
+        const choice = j.choices && j.choices[0];
+        if (!choice) return;
+        const delta = choice.delta || choice.message;
+        if (delta) handleDelta(delta);
+      };
+      for (;;) {
+        armIdle();
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || '';
+        for (const line of lines) processLine(line);
+      }
+      buf += decoder.decode();
+      if (buf.trim()) processLine(buf);
     }
-    buf += decoder.decode();
-    if (buf.trim()) processLine(buf);
+  } catch (err) {
+    if (signal && signal.aborted) throw err;
+    if (idleTimedOut) throw timeoutError('استجابة النموذج');
+    throw err;
+  } finally {
+    clearTimeout(idleTimer);
   }
 
   const calls = toolCalls
@@ -556,4 +578,4 @@ async function runAgent({ sessionId, history, modelKey, workspace, settings, emi
   return snapshot(stopReason, { model: usedModel });
 }
 
-module.exports = { runAgent };
+module.exports = { runAgent, streamChat };

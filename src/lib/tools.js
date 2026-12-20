@@ -425,17 +425,49 @@ function runCommand(workspace, args, ctx) {
         let timedOut = false;
         let settled = false;
         const isWin = process.platform === 'win32';
-        const shellCmd = isWin ? `chcp 65001>nul & ${args.command}` : args.command;
-        const child = spawn(shellCmd, {
+        const spawnOpts = {
           cwd,
-          shell: true,
           windowsHide: true,
           env: { ...process.env, CI: '1', FORCE_COLOR: '0', NO_COLOR: '1', PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
-        });
+        };
+        let tmpFile = null;
+        let child = null;
+        // أوامر متعددة الأسطر لا تعمل عبر shell:true في cmd.exe — نكتبها كملف مؤقت
+        if (isWin && /[\r\n]/.test(args.command)) {
+          const tmpBase = `hero-cmd-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+          const inline = args.command.match(/^\s*(py|python3?|node)(?:\.exe)?\s+-([ce])\s+"([\s\S]*)"\s*$/i);
+          try {
+            if (inline) {
+              const bin = inline[1].toLowerCase();
+              const code = inline[3].replace(/\\"/g, '"');
+              tmpFile = path.join(os.tmpdir(), `${tmpBase}${bin === 'node' ? '.js' : '.py'}`);
+              fs.writeFileSync(tmpFile, code, 'utf8');
+              child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', inline[1], tmpFile], { ...spawnOpts, shell: false });
+            } else {
+              tmpFile = path.join(os.tmpdir(), `${tmpBase}.cmd`);
+              fs.writeFileSync(tmpFile, `@echo off\r\nchcp 65001>nul\r\n${args.command}\r\n`, 'utf8');
+              child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', tmpFile], { ...spawnOpts, shell: false });
+            }
+          } catch {
+            tmpFile = null;
+            child = null;
+          }
+        }
+        if (!child) {
+          const shellCmd = isWin ? `chcp 65001>nul & ${args.command}` : args.command;
+          child = spawn(shellCmd, { ...spawnOpts, shell: true });
+        }
         const finish = (code, signal) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          if (tmpFile) {
+            try {
+              fs.unlinkSync(tmpFile);
+            } catch {
+              /* ignore */
+            }
+          }
           if (ctx.signal) ctx.signal.removeEventListener('abort', onAbort);
           const stdout = decodeConsole(Buffer.concat(outChunks));
           const stderr = decodeConsole(Buffer.concat(errChunks));
