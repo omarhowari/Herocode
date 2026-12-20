@@ -127,6 +127,44 @@ textarea:focus {
   text-decoration: underline;
 }
 
+.lg-title {
+  text-align: center;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.lg-note {
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.btn-google {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: #ffffff;
+  color: #1f1f1f;
+  font-weight: 700;
+  border-radius: 12px;
+  padding: 13px 16px;
+  width: 100%;
+  font-size: 16px;
+}
+
+.btn-google:active {
+  background: #e8eaed;
+}
+
+.btn-google .g-mark {
+  font-size: 19px;
+  font-weight: 800;
+  color: #4285f4;
+}
+
 .err-box {
   background: rgba(224, 108, 92, 0.12);
   border: 1px solid rgba(224, 108, 92, 0.45);

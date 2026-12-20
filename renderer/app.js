@@ -2801,7 +2801,7 @@
             </div>`
           : `<div class="key-row"><button class="btn-mini" type="button" data-remote-restart>إعادة إنشاء الرابط</button></div>`
       }
-      <p class="step-hint">افتح تطبيق الهاتف وأدخل هذا الرابط، ثم سجّل الدخول ${st.email ? `بنفس بريدك الإلكتروني <span class="ltr">${escapeHtml(st.email)}</span> ` : 'بنفس اسم المستخدم '}وكلمة المرور. الرابط يتغيّر عند إعادة تشغيل الكمبيوتر — انسخه من هنا وضع الجديد في التطبيق. كل المحادثات مشتركة مع الكمبيوتر، والمهام تُنفَّذ هنا.</p>`;
+      <p class="step-hint">افتح تطبيق الهاتف: سجّل الدخول بحساب Google ${st.email ? `نفسه <span class="ltr">${escapeHtml(st.email)}</span> ` : ''}أو بنفس البريد وكلمة المرور، ثم الصق هذا الرابط عند أول اتصال. الرابط يتغيّر عند إعادة تشغيل الكمبيوتر — انسخه من هنا وضع الجديد في التطبيق. كل المحادثات مشتركة مع الكمبيوتر، والمهام تُنفَّذ هنا.</p>`;
     const copyBtn = area.querySelector('[data-copy-remote]');
     if (copyBtn) {
       copyBtn.addEventListener('click', async () => {
@@ -2909,8 +2909,8 @@
       el.dataset.mode = 'setup';
       el.innerHTML = `<p class="step-hint">${
         accountEmail
-          ? `اربط الهاتف بحسابك <b class="ltr">${escapeHtml(accountEmail)}</b> — سجّل الدخول في تطبيق الهاتف بنفس البريد الإلكتروني وكلمة المرور، والمهام تُنفَّذ على هذا الكمبيوتر وتظهر في نفس المحادثات.`
-          : 'أنشئ حساباً واحداً لتسجيل الدخول من هاتفك وطلب المهام من أي مكان — المهام تُنفَّذ على هذا الكمبيوتر وتظهر في نفس المحادثات.'
+          ? `اربط الهاتف بحسابك <b class="ltr">${escapeHtml(accountEmail)}</b> — يظهر رابط الهاتف بعد التفعيل، ثم سجّل الدخول في تطبيق الهاتف بحساب Google نفسه (وكلمة المرور هنا خيار احتياطي). المهام تُنفَّذ على هذا الكمبيوتر وتظهر في نفس المحادثات.`
+          : 'أنشئ حساباً واحداً لتسجيل الدخول من هاتفك بحساب Google وطلب المهام من أي مكان — المهام تُنفَّذ على هذا الكمبيوتر وتظهر في نفس المحادثات.'
       }</p>
         <div class="custom-form">
           <input class="field-input" id="ruser" type="${accountEmail ? 'email' : 'text'}" placeholder="البريد الإلكتروني" value="${escapeHtml(accountEmail)}" ${accountEmail ? 'readonly' : ''} autocomplete="off" spellcheck="false" />

@@ -3,10 +3,17 @@ package com.herocod.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
+import android.util.Base64;
+import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceError;
@@ -14,19 +21,72 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 
 public class MainActivity extends Activity {
     private static final String PREFS = "hero";
     private static final String KEY_URL = "server_url";
+    private static final String KEY_ID_TOKEN = "google_id_token";
+    private static final String KEY_EMAIL = "google_email";
+    private static final String KEY_SESSION_TOKEN = "session_token";
+    private static final String KEY_SESSION_USER = "session_user";
     private static final int BG = Color.parseColor("#071412");
+    private static final String AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+    private static final String TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 
     private WebView web;
     private SharedPreferences prefs;
+    private FrameLayout root;
+    private LinearLayout loginView;
+    private TextView loginError;
+    private TextView loginCancel;
+    private Button loginBtn;
+    private ProgressBar loginProgress;
+    private boolean loginFromWeb = false;
     private boolean errorShown = false;
     private boolean dialogOpen = false;
+
+    private ServerSocket loopback;
+    private int loopbackPort = 0;
+    private String pendingState = "";
+    private String pendingVerifier = "";
+    private String pendingRedirect = "";
+    private final Object authLock = new Object();
+
+    private float dp(float v) {
+        return v * getResources().getDisplayMetrics().density;
+    }
+
+    private boolean googleConfigured() {
+        return !AuthConfig.GOOGLE_CLIENT_ID.isEmpty() && !AuthConfig.GOOGLE_CLIENT_SECRET.isEmpty();
+    }
+
+    private boolean hasGoogleSession() {
+        String token = prefs.getString(KEY_ID_TOKEN, "");
+        return token != null && !token.isEmpty();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -35,11 +95,18 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
 
-        FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.setBackgroundColor(BG);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
         web = new WebView(this);
         web.setBackgroundColor(BG);
         root.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        loginView = buildLoginView();
+        loginView.setVisibility(View.GONE);
+        root.addView(loginView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         setContentView(root);
 
         WebSettings ws = web.getSettings();
@@ -75,11 +142,385 @@ public class MainActivity extends Activity {
                     }
                 });
 
+        if (!googleConfigured()) {
+            enterApp();
+        } else if (hasGoogleSession()) {
+            enterApp();
+        } else {
+            showLogin("", false);
+        }
+    }
+
+    private LinearLayout buildLoginView() {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setGravity(Gravity.CENTER);
+        v.setBackgroundColor(BG);
+        v.setPadding((int) dp(28), (int) dp(36), (int) dp(28), (int) dp(28));
+        v.setClickable(true);
+
+        TextView title = new TextView(this);
+        title.setText("Hero Code");
+        title.setTextColor(Color.parseColor("#35b06a"));
+        title.setTextSize(32);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        v.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("وكيل البرمجة على كمبيوترك — من هاتفك");
+        sub.setTextColor(Color.parseColor("#a2b7ae"));
+        sub.setTextSize(15);
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(6);
+        v.addView(sub, lp);
+
+        TextView heading = new TextView(this);
+        heading.setText("تسجيل الدخول أو إنشاء حساب بحساب Google");
+        heading.setTextColor(Color.parseColor("#e9efe9"));
+        heading.setTextSize(18);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        heading.setGravity(Gravity.CENTER);
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(34);
+        v.addView(heading, lp);
+
+        TextView note = new TextView(this);
+        note.setText("استخدم نفس حساب Google المسجّل به على الكمبيوتر.\nأول مرة؟ يتم إنشاء الحساب وربطه تلقائياً.");
+        note.setTextColor(Color.parseColor("#a2b7ae"));
+        note.setTextSize(14);
+        note.setGravity(Gravity.CENTER);
+        note.setLineSpacing(dp(4), 1f);
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(10);
+        v.addView(note, lp);
+
+        loginBtn = new Button(this);
+        loginBtn.setText("تسجيل الدخول بحساب Google");
+        loginBtn.setAllCaps(false);
+        loginBtn.setTextColor(Color.parseColor("#1f1f1f"));
+        loginBtn.setTextSize(16);
+        loginBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable gbg = new GradientDrawable();
+        gbg.setColor(Color.WHITE);
+        gbg.setCornerRadius(dp(12));
+        loginBtn.setBackground(gbg);
+        loginBtn.setPadding((int) dp(16), (int) dp(14), (int) dp(16), (int) dp(14));
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(26);
+        v.addView(loginBtn, lp);
+        loginBtn.setOnClickListener(view -> startGoogleLogin());
+
+        loginProgress = new ProgressBar(this);
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(14);
+        lp.gravity = Gravity.CENTER;
+        loginProgress.setVisibility(View.GONE);
+        v.addView(loginProgress, lp);
+
+        loginError = new TextView(this);
+        loginError.setTextColor(Color.parseColor("#ffb4a8"));
+        loginError.setTextSize(14);
+        loginError.setGravity(Gravity.CENTER);
+        loginError.setVisibility(View.GONE);
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(14);
+        v.addView(loginError, lp);
+
+        loginCancel = new TextView(this);
+        loginCancel.setText("رجوع");
+        loginCancel.setTextColor(Color.parseColor("#a2b7ae"));
+        loginCancel.setTextSize(15);
+        loginCancel.setGravity(Gravity.CENTER);
+        loginCancel.setPadding((int) dp(12), (int) dp(14), (int) dp(12), (int) dp(14));
+        loginCancel.setVisibility(View.GONE);
+        loginCancel.setOnClickListener(view -> hideLoginToWeb());
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(8);
+        v.addView(loginCancel, lp);
+
+        return v;
+    }
+
+    private void showLogin(String msg, boolean fromWeb) {
+        loginFromWeb = fromWeb;
+        web.setVisibility(View.GONE);
+        loginView.setVisibility(View.VISIBLE);
+        loginProgress.setVisibility(View.GONE);
+        loginBtn.setEnabled(true);
+        if (msg != null && !msg.isEmpty()) {
+            loginError.setText(msg);
+            loginError.setVisibility(View.VISIBLE);
+        } else {
+            loginError.setVisibility(View.GONE);
+        }
+        loginCancel.setVisibility(fromWeb ? View.VISIBLE : View.GONE);
+    }
+
+    private void hideLoginToWeb() {
+        loginView.setVisibility(View.GONE);
+        web.setVisibility(View.VISIBLE);
+        loginFromWeb = false;
+    }
+
+    private void enterApp() {
+        loginView.setVisibility(View.GONE);
+        web.setVisibility(View.VISIBLE);
+        loginFromWeb = false;
+        errorShown = false;
         String saved = prefs.getString(KEY_URL, "");
         if (saved == null || saved.isEmpty()) {
             showServerDialog("", false);
         } else {
             loadServer(saved);
+        }
+    }
+
+    private void finishLoginSuccess() {
+        loginProgress.setVisibility(View.GONE);
+        loginBtn.setEnabled(true);
+        loginError.setVisibility(View.GONE);
+        enterApp();
+    }
+
+    private void finishLoginError(String msg) {
+        loginProgress.setVisibility(View.GONE);
+        loginBtn.setEnabled(true);
+        loginError.setText(msg == null ? "" : msg);
+        loginError.setVisibility(View.VISIBLE);
+    }
+
+    private static String base64Url(byte[] data) {
+        return Base64.encodeToString(data, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+    }
+
+    private static String hex(byte[] data) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : data) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private void startGoogleLogin() {
+        if (!googleConfigured()) {
+            finishLoginError("تسجيل الدخول بحساب Google غير مفعّل في هذا الإصدار");
+            return;
+        }
+        try {
+            int port = ensureLoopback();
+            byte[] random = new byte[32];
+            new SecureRandom().nextBytes(random);
+            String verifier = base64Url(random);
+            String challenge = base64Url(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
+            byte[] stateBytes = new byte[16];
+            new SecureRandom().nextBytes(stateBytes);
+            String state = hex(stateBytes);
+            String redirect = "http://127.0.0.1:" + port + "/callback";
+            synchronized (authLock) {
+                pendingState = state;
+                pendingVerifier = verifier;
+                pendingRedirect = redirect;
+            }
+            Uri.Builder b = Uri.parse(AUTH_ENDPOINT).buildUpon();
+            b.appendQueryParameter("client_id", AuthConfig.GOOGLE_CLIENT_ID);
+            b.appendQueryParameter("redirect_uri", redirect);
+            b.appendQueryParameter("response_type", "code");
+            b.appendQueryParameter("scope", "openid email profile");
+            b.appendQueryParameter("code_challenge", challenge);
+            b.appendQueryParameter("code_challenge_method", "S256");
+            b.appendQueryParameter("state", state);
+            b.appendQueryParameter("prompt", "select_account");
+            loginError.setVisibility(View.GONE);
+            loginBtn.setEnabled(false);
+            loginProgress.setVisibility(View.VISIBLE);
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(b.build().toString()));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            synchronized (authLock) {
+                pendingState = "";
+            }
+            finishLoginError("تعذّر فتح متصفح Google — تأكد من وجود متصفح على الهاتف");
+        }
+    }
+
+    private synchronized int ensureLoopback() throws Exception {
+        if (loopback != null && !loopback.isClosed()) return loopbackPort;
+        ServerSocket ss = new ServerSocket(0, 20, InetAddress.getByName("127.0.0.1"));
+        loopback = ss;
+        loopbackPort = ss.getLocalPort();
+        Thread t = new Thread(() -> {
+            while (true) {
+                try {
+                    Socket s = ss.accept();
+                    handleLoopback(s);
+                } catch (Exception e) {
+                    if (ss.isClosed()) break;
+                }
+            }
+        }, "hero-loopback");
+        t.setDaemon(true);
+        t.start();
+        return loopbackPort;
+    }
+
+    private void handleLoopback(Socket socket) {
+        try {
+            socket.setSoTimeout(10000);
+            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            String line = in.readLine();
+            if (line == null) {
+                socket.close();
+                return;
+            }
+            for (int i = 0; i < 40; i++) {
+                String h = in.readLine();
+                if (h == null || h.isEmpty()) break;
+            }
+            String target = "";
+            String[] parts = line.split(" ");
+            if (parts.length >= 2) target = parts[1];
+            Uri uri = Uri.parse("http://127.0.0.1" + target);
+            if (!"/callback".equals(uri.getPath())) {
+                respondHtml(socket, 404, "غير موجود", "هذه الصفحة خاصة بتسجيل الدخول.");
+                return;
+            }
+            String state = uri.getQueryParameter("state");
+            String error = uri.getQueryParameter("error");
+            String code = uri.getQueryParameter("code");
+            String expected;
+            String redirect;
+            String verifier;
+            synchronized (authLock) {
+                expected = pendingState;
+                redirect = pendingRedirect;
+                verifier = pendingVerifier;
+                pendingState = "";
+            }
+            if (expected.isEmpty() || state == null || !expected.equals(state)) {
+                respondHtml(socket, 400, "طلب غير صالح", "انتهت صلاحية تسجيل الدخول. ارجع إلى تطبيق Hero Code وحاول مجدداً.");
+                return;
+            }
+            if (error != null && !error.isEmpty()) {
+                String msg = "access_denied".equals(error) ? "تم إلغاء تسجيل الدخول" : ("تعذّر تسجيل الدخول: " + error);
+                respondHtml(socket, 200, "لم يكتمل تسجيل الدخول", "يمكنك إغلاق هذه الصفحة والعودة إلى تطبيق Hero Code.");
+                runOnUiThread(() -> finishLoginError(msg));
+                return;
+            }
+            if (code == null || code.isEmpty()) {
+                respondHtml(socket, 400, "طلب غير مكتمل", "لم يصل رمز التفويض من Google. حاول مجدداً من التطبيق.");
+                runOnUiThread(() -> finishLoginError("لم يصل رمز التفويض من Google"));
+                return;
+            }
+            try {
+                String[] tokens = exchangeGoogleCode(code, redirect, verifier);
+                prefs.edit().putString(KEY_ID_TOKEN, tokens[0]).putString(KEY_EMAIL, tokens[1]).apply();
+                respondHtml(socket, 200, "تم تسجيل الدخول بنجاح", "تم تسجيل الدخول بحساب " + tokens[1] + " — ارجع الآن إلى تطبيق Hero Code.");
+                runOnUiThread(this::finishLoginSuccess);
+            } catch (Exception ex) {
+                String msg = ex.getMessage() != null ? ex.getMessage() : "تعذّر إكمال تسجيل الدخول مع Google";
+                respondHtml(socket, 200, "تعذّر إكمال تسجيل الدخول", msg);
+                runOnUiThread(() -> finishLoginError(msg));
+            }
+        } catch (Exception e) {
+            /* تجاهل */
+        } finally {
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+                /* تجاهل */
+            }
+        }
+    }
+
+    private static String readAll(InputStream is) throws Exception {
+        if (is == null) return "";
+        BufferedReader r = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = r.readLine()) != null) sb.append(line);
+        r.close();
+        return sb.toString();
+    }
+
+    private String[] exchangeGoogleCode(String code, String redirect, String verifier) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(TOKEN_ENDPOINT).openConnection();
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(20000);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
+        String form =
+                "code=" + URLEncoder.encode(code, "UTF-8")
+                        + "&client_id=" + URLEncoder.encode(AuthConfig.GOOGLE_CLIENT_ID, "UTF-8")
+                        + "&client_secret=" + URLEncoder.encode(AuthConfig.GOOGLE_CLIENT_SECRET, "UTF-8")
+                        + "&redirect_uri=" + URLEncoder.encode(redirect, "UTF-8")
+                        + "&grant_type=authorization_code"
+                        + "&code_verifier=" + URLEncoder.encode(verifier, "UTF-8");
+        OutputStream os = conn.getOutputStream();
+        os.write(form.getBytes(StandardCharsets.UTF_8));
+        os.close();
+        int status = conn.getResponseCode();
+        InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        String body = readAll(is);
+        conn.disconnect();
+        JSONObject j = new JSONObject(body == null || body.isEmpty() ? "{}" : body);
+        String idToken = j.optString("id_token", "");
+        if (status >= 400 || idToken.isEmpty()) {
+            String desc = j.optString("error_description", "");
+            if (desc.isEmpty()) desc = j.optString("error", "");
+            if (desc.isEmpty()) desc = "رفض خادم Google الطلب";
+            throw new Exception(desc);
+        }
+        String[] seg = idToken.split("\\.");
+        if (seg.length < 2) throw new Exception("رمز الحساب غير صالح");
+        byte[] decoded = Base64.decode(seg[1], Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        JSONObject claims = new JSONObject(new String(decoded, StandardCharsets.UTF_8));
+        String email = claims.optString("email", "");
+        boolean verified = claims.optBoolean("email_verified", false) || "true".equals(claims.optString("email_verified", ""));
+        String aud = claims.optString("aud", "");
+        if (email.isEmpty() || !verified) throw new Exception("حساب Google غير موثّق");
+        if (!aud.isEmpty() && !aud.equals(AuthConfig.GOOGLE_CLIENT_ID)) throw new Exception("رمز Google لا يطابق التطبيق");
+        return new String[] { idToken, email };
+    }
+
+    private static String esc(String s) {
+        return String.valueOf(s == null ? "" : s)
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
+    }
+
+    private void respondHtml(Socket socket, int status, String title, String message) {
+        try {
+            String html =
+                    "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
+                            + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>"
+                            + esc(title)
+                            + "</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#071412;color:#e9efe9;font-family:Tahoma,'Segoe UI',sans-serif}"
+                            + ".card{max-width:380px;margin:20px;padding:30px 24px;border-radius:16px;background:#0a1a17;border:1px solid #1e3a32;text-align:center}"
+                            + "h1{font-size:20px;margin:0 0 10px;color:#35b06a}p{font-size:15px;line-height:1.7;color:#a2b7ae;margin:0}</style></head>"
+                            + "<body><div class=\"card\"><h1>"
+                            + esc(title)
+                            + "</h1><p>"
+                            + esc(message)
+                            + "</p></div></body></html>";
+            byte[] body = html.getBytes(StandardCharsets.UTF_8);
+            String reason = status == 200 ? "OK" : (status == 404 ? "Not Found" : "Bad Request");
+            String headers =
+                    "HTTP/1.1 " + status + " " + reason + "\r\n"
+                            + "Content-Type: text/html; charset=utf-8\r\n"
+                            + "Content-Length: " + body.length + "\r\n"
+                            + "Cache-Control: no-store\r\n"
+                            + "Connection: close\r\n\r\n";
+            OutputStream out = socket.getOutputStream();
+            out.write(headers.getBytes(StandardCharsets.US_ASCII));
+            out.write(body);
+            out.flush();
+        } catch (Exception ignored) {
+            /* تجاهل */
         }
     }
 
@@ -115,13 +556,13 @@ public class MainActivity extends Activity {
         input.setHint("https://xxxx.trycloudflare.com");
         input.setText(prefill == null ? "" : prefill);
         input.setSingleLine(true);
-        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        int pad = (int) dp(20);
         FrameLayout box = new FrameLayout(this);
         box.setPadding(pad, pad / 2, pad, 0);
         box.addView(input);
         new AlertDialog.Builder(this)
-                .setTitle(isError ? "تعذّر الاتصال — رابط الكمبيوتر" : "رابط الكمبيوتر")
-                .setMessage("انسخ الرابط من Hero Code على الكمبيوتر:\nالإعدادات ← الهاتف (التحكم عن بُعد)")
+                .setTitle(isError ? "تعذّر الاتصال — رابط الكمبيوتر" : "ربط الكمبيوتر")
+                .setMessage("انسخ الرابط من Hero Code على الكمبيوتر:\nالإعدادات ← الهاتف (التحكم عن بُعد)\nثم أكمل الدخول بحساب Google.")
                 .setView(box)
                 .setCancelable(false)
                 .setPositiveButton(
@@ -155,10 +596,74 @@ public class MainActivity extends Activity {
         public String getServerUrl() {
             return prefs.getString(KEY_URL, "");
         }
+
+        @JavascriptInterface
+        public boolean isGoogleConfigured() {
+            return googleConfigured();
+        }
+
+        @JavascriptInterface
+        public String getGoogleIdToken() {
+            return prefs.getString(KEY_ID_TOKEN, "");
+        }
+
+        @JavascriptInterface
+        public String getSession() {
+            String token = prefs.getString(KEY_SESSION_TOKEN, "");
+            if (token == null || token.isEmpty()) return "";
+            try {
+                JSONObject o = new JSONObject();
+                o.put("token", token);
+                o.put("username", prefs.getString(KEY_SESSION_USER, ""));
+                return o.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void setSession(String token, String username) {
+            String t = token == null ? "" : token;
+            String u = username == null ? "" : username;
+            prefs.edit().putString(KEY_SESSION_TOKEN, t).putString(KEY_SESSION_USER, u).apply();
+        }
+
+        @JavascriptInterface
+        public void clearSession() {
+            prefs.edit().remove(KEY_SESSION_TOKEN).remove(KEY_SESSION_USER).apply();
+        }
+
+        @JavascriptInterface
+        public void signInWithGoogle() {
+            runOnUiThread(() -> showLogin("", true));
+        }
+
+        @JavascriptInterface
+        public void logout() {
+            prefs.edit()
+                    .remove(KEY_ID_TOKEN)
+                    .remove(KEY_EMAIL)
+                    .remove(KEY_SESSION_TOKEN)
+                    .remove(KEY_SESSION_USER)
+                    .apply();
+            runOnUiThread(
+                    () -> {
+                        web.loadUrl("about:blank");
+                        showLogin("", false);
+                    });
+        }
     }
 
     @Override
     public void onBackPressed() {
+        if (loginView.getVisibility() == View.VISIBLE) {
+            if (loginFromWeb) {
+                hideLoginToWeb();
+            } else {
+                super.onBackPressed();
+            }
+            return;
+        }
         if (web != null && web.canGoBack()) {
             web.goBack();
             return;
@@ -168,6 +673,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try {
+            if (loopback != null) loopback.close();
+        } catch (Exception ignored) {
+            /* تجاهل */
+        }
+        loopback = null;
         if (web != null) {
             web.destroy();
             web = null;

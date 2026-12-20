@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const permissions = require('./permissions');
+const authConfig = require('./auth-config');
 
 const PORT = 31417;
 const MAX_BODY = 1024 * 1024;
@@ -17,6 +18,25 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function normalizeEmail(email) {
   const e = String(email || '').trim().toLowerCase();
   return EMAIL_RE.test(e) && e.length <= 254 ? e : '';
+}
+
+function googleClientId() {
+  return String(process.env.HERO_GOOGLE_CLIENT_ID || authConfig.googleClientId || '').trim();
+}
+
+function googleClientSecret() {
+  return String(process.env.HERO_GOOGLE_CLIENT_SECRET || authConfig.googleClientSecret || '').trim();
+}
+
+function googleConfigured() {
+  return Boolean(googleClientId() && googleClientSecret());
+}
+
+function tokenInfoUrl(idToken) {
+  const base = process.env.HERO_TEST_TOKENINFO_URL || 'https://oauth2.googleapis.com/tokeninfo';
+  const u = new URL(base);
+  u.searchParams.set('id_token', idToken);
+  return u.toString();
 }
 
 function sha256(s) {
@@ -179,12 +199,83 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
       return { error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة', code: 401 };
     }
     failLock.count = 0;
+    return issueToken(acc);
+  }
+
+  function issueToken(acc) {
+    const now = Date.now();
     const token = crypto.randomBytes(32).toString('hex');
-    acc.tokens = acc.tokens.filter((t) => t.expiresAt > now);
+    acc.tokens = (acc.tokens || []).filter((t) => t.expiresAt > now);
     acc.tokens.push({ hash: sha256(token), createdAt: now, expiresAt: now + TOKEN_TTL_MS });
     if (acc.tokens.length > 20) acc.tokens = acc.tokens.slice(-20);
     writeAccount(acc);
     return { token, username: acc.username, email: acc.email || '', displayName: acc.email || acc.username };
+  }
+
+  async function verifyGoogleIdToken(idToken) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 12000);
+    try {
+      const res = await fetch(tokenInfoUrl(idToken), { signal: ac.signal });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) return null;
+      return data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function loginWithGoogle(idToken) {
+    const raw = String(idToken || '').trim();
+    if (!raw || raw.length > 6000) return { error: 'رمز Google غير صالح', code: 400 };
+    const cid = googleClientId();
+    if (!cid || !googleClientSecret()) return { error: 'تسجيل الدخول بحساب Google غير مفعّل على الكمبيوتر', code: 400 };
+    let info;
+    try {
+      info = await verifyGoogleIdToken(raw);
+    } catch {
+      info = null;
+    }
+    if (!info) {
+      return { error: 'تعذّر التحقق من حساب Google — تأكد من اتصال الكمبيوتر بالإنترنت', code: 502 };
+    }
+    if (String(info.aud || '') !== cid) return { error: 'رمز Google غير صالح', code: 400 };
+    const verified = info.email_verified === true || info.email_verified === 'true';
+    const email = normalizeEmail(info.email);
+    if (!email || !verified) return { error: 'حساب Google غير موثّق', code: 400 };
+    if (info.exp && Number(info.exp) * 1000 < Date.now()) {
+      return { error: 'انتهت صلاحية تسجيل الدخول بحساب Google — أعد المحاولة', code: 400 };
+    }
+    const desktopEmail = typeof getEmail === 'function' ? normalizeEmail(getEmail()) : '';
+    if (desktopEmail) linkEmailAddress(desktopEmail);
+    const prev = readAccount();
+    const expected = desktopEmail || (prev && normalizeEmail(prev.email)) || '';
+    if (!expected) {
+      return { error: 'سجّل الدخول بحساب Google على الكمبيوتر أولاً ثم أعد المحاولة من الهاتف', code: 409 };
+    }
+    if (email !== expected) {
+      return { error: 'هذا الحساب غير مربوط بهذا الكمبيوتر — استخدم نفس حساب Google المسجّل على الكمبيوتر', code: 403 };
+    }
+    let acc = prev;
+    if (!acc) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      acc = {
+        username: expected,
+        email: expected,
+        salt,
+        hash: scryptHash(crypto.randomBytes(32).toString('hex'), salt),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        tokens: [],
+      };
+    }
+    if (acc.email !== expected) acc.email = expected;
+    acc.updatedAt = Date.now();
+    failLock.count = 0;
+    failLock.until = 0;
+    const r = issueToken(acc);
+    if (!tunnel.proc) startTunnel();
+    return r;
   }
 
   function checkAuth(req) {
@@ -534,7 +625,14 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     if (method === 'GET' && p === '/m/style.css') return serveMobileFile(res, 'style.css', 'text/css; charset=utf-8');
 
     if (p === '/api/ping' && method === 'GET') {
-      return json(res, 200, { app: 'hero-code', ok: true, version, needsSetup: !readAccount() });
+      return json(res, 200, { app: 'hero-code', ok: true, version, needsSetup: !readAccount(), google: googleConfigured() });
+    }
+
+    if (p === '/api/google/token' && method === 'POST') {
+      const body = await readBody(req);
+      const r = await loginWithGoogle(body.idToken);
+      if (r.error) return json(res, r.code || 400, { error: r.error });
+      return json(res, 200, { token: r.token, username: r.username, email: r.email, displayName: r.displayName, version });
     }
 
     if (p === '/api/login' && method === 'POST') {

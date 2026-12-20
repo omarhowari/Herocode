@@ -195,6 +195,49 @@ function writeZip(entries, outPath) {
   fs.writeFileSync(outPath, Buffer.concat([...chunks, ...cdChunks, eocd]));
 }
 
+function loadGoogleSecrets() {
+  let id = String(process.env.HERO_GOOGLE_CLIENT_ID || '').trim();
+  let secret = String(process.env.HERO_GOOGLE_CLIENT_SECRET || '').trim();
+  if (!id || !secret) {
+    try {
+      const cfg = require(path.join(root, 'src', 'lib', 'auth-config.js'));
+      id = id || String(cfg.googleClientId || '').trim();
+      secret = secret || String(cfg.googleClientSecret || '').trim();
+    } catch {
+      /* تجاهل */
+    }
+  }
+  if (!id || !secret) {
+    try {
+      const asar = require('@electron/asar');
+      const local = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Local');
+      const asarPath = path.join(local, 'Programs', 'HeroCode', 'resources', 'app.asar');
+      if (fs.existsSync(asarPath)) {
+        const src = asar.extractFile(asarPath, 'src\\lib\\auth-config.js').toString('utf8');
+        const json = JSON.parse(src.slice(src.indexOf('{'), src.lastIndexOf('}') + 1));
+        id = id || String(json.googleClientId || '').trim();
+        secret = secret || String(json.googleClientSecret || '').trim();
+      }
+    } catch {
+      /* تجاهل */
+    }
+  }
+  return { id, secret };
+}
+
+function javaString(s) {
+  return '"' + String(s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n') + '"';
+}
+
+function writeAuthConfig(javaGenDir) {
+  const { id, secret } = loadGoogleSecrets();
+  const dir = path.join(javaGenDir, 'com', 'herocod', 'app');
+  fs.mkdirSync(dir, { recursive: true });
+  const source = `package com.herocod.app;\n\nfinal class AuthConfig {\n  static final String GOOGLE_CLIENT_ID = ${javaString(id)};\n  static final String GOOGLE_CLIENT_SECRET = ${javaString(secret)};\n}\n`;
+  fs.writeFileSync(path.join(dir, 'AuthConfig.java'), source, 'utf8');
+  return Boolean(id && secret);
+}
+
 function ensureKeystore(javaExe, keytoolExe) {
   fs.mkdirSync(ksDir, { recursive: true });
   if (fs.existsSync(ksFile) && fs.existsSync(ksPassFile)) return;
@@ -282,6 +325,9 @@ function main() {
     genDir,
     '--auto-add-overlay',
   ]);
+
+  const googleReady = writeAuthConfig(genDir);
+  console.log(googleReady ? 'Google sign-in: enabled in APK' : 'Google sign-in: disabled (missing credentials)');
 
   console.log('2/6 javac…');
   const javaFiles = walk(genDir, []).concat(walk(javaSrcDir, [])).filter((f) => f.endsWith('.java'));

@@ -25,7 +25,66 @@
     modelSheetOpen: false,
     modelSearch: '',
     modelError: '',
+    showPasswordForm: false,
   };
+
+  function heroBridge() {
+    try {
+      return window.HeroApp && typeof window.HeroApp === 'object' ? window.HeroApp : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function bridgeGoogleConfigured() {
+    const b = heroBridge();
+    if (!b) return false;
+    try {
+      if (typeof b.isGoogleConfigured === 'function') return Boolean(b.isGoogleConfigured());
+      if (typeof b.getGoogleIdToken === 'function') return Boolean(b.getGoogleIdToken());
+    } catch (e) {
+      /* تجاهل */
+    }
+    return false;
+  }
+
+  function hasGoogleToken() {
+    const b = heroBridge();
+    if (!b || typeof b.getGoogleIdToken !== 'function') return false;
+    try {
+      return Boolean(b.getGoogleIdToken());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function bridgeGetSession() {
+    const b = heroBridge();
+    if (!b || typeof b.getSession !== 'function') return null;
+    try {
+      const raw = b.getSession();
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      return s && s.token ? s : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function applySession(r) {
+    state.token = r.token;
+    state.username = r.displayName || r.username || '';
+    localStorage.setItem(TOKEN_KEY, r.token);
+    localStorage.setItem(USER_KEY, state.username);
+    const b = heroBridge();
+    if (b && typeof b.setSession === 'function') {
+      try {
+        b.setSession(state.token, state.username);
+      } catch (e) {
+        /* تجاهل */
+      }
+    }
+  }
 
   function escapeHtml(s) {
     return String(s == null ? '' : s)
@@ -115,6 +174,12 @@
     }
     if (res.status === 401) {
       clearSession();
+      if (!o._retried && hasGoogleToken()) {
+        const authErr = await exchangeGoogleToken();
+        if (!authErr) return api(path, { ...o, _retried: true });
+        showLogin(authErr);
+        throw new Error(authErr);
+      }
       showLogin((data && data.error) || 'انتهت الجلسة — سجّل الدخول من جديد');
       throw new Error('انتهت الجلسة');
     }
@@ -127,6 +192,41 @@
     state.username = '';
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
+    const b = heroBridge();
+    if (b && typeof b.clearSession === 'function') {
+      try {
+        b.clearSession();
+      } catch (e) {
+        /* تجاهل */
+      }
+    }
+  }
+
+  async function exchangeGoogleToken() {
+    const b = heroBridge();
+    let idToken = '';
+    try {
+      idToken = b && typeof b.getGoogleIdToken === 'function' ? b.getGoogleIdToken() : '';
+    } catch (e) {
+      idToken = '';
+    }
+    if (!idToken) return 'سجّل الدخول بحساب Google';
+    let res;
+    let data = null;
+    try {
+      res = await fetch('/api/google/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+        cache: 'no-store',
+      });
+      data = await res.json().catch(() => null);
+    } catch (e) {
+      return 'تعذّر الاتصال بالكمبيوتر — تأكد أن Hero Code مفتوح على الكمبيوتر والإنترنت متاح';
+    }
+    if (!res.ok || !data || !data.token) return (data && data.error) || 'تعذّر الدخول بحساب Google';
+    applySession(data);
+    return '';
   }
 
   function stopPolling() {
@@ -335,12 +435,14 @@
     state.view = 'login';
     state.loginError = msg || '';
     state.chatId = null;
+    state.showPasswordForm = false;
     renderLogin();
     fetch('/api/ping')
       .then((r) => r.json())
       .then((p) => {
+        const prev = state.needsSetup;
         state.needsSetup = Boolean(p && p.needsSetup);
-        if (state.view === 'login' && state.needsSetup) renderLogin();
+        if (state.view === 'login' && prev !== state.needsSetup) renderLogin();
       })
       .catch(() => {});
   }
@@ -350,17 +452,58 @@
     return '<button class="btn-ghost" type="button" id="change-server">⚙ تغيير رابط الكمبيوتر</button>';
   }
 
+  function loginHint() {
+    if (!state.needsSetup) return '';
+    if (bridgeGoogleConfigured()) {
+      return '<div class="hint-box">سجّل الدخول على الكمبيوتر بنفس حساب Google وأنشئ رابط الهاتف من الإعدادات ← <b>الهاتف (التحكم عن بُعد)</b>، ثم سجّل الدخول هنا بالزر نفسه.</div>';
+    }
+    return '<div class="hint-box">لم يُنشأ حساب بعد. افتح Hero Code على الكمبيوتر ← الإعدادات ← <b>الهاتف (التحكم عن بُعد)</b> ← اربط الهاتف ببريدك وكلمة مرور، ثم سجّل الدخول هنا بنفس البريد الإلكتروني.</div>';
+  }
+
   function renderLogin() {
+    const nativeGoogle = bridgeGoogleConfigured();
+    if (nativeGoogle && !state.showPasswordForm) {
+      app.innerHTML = `<div class="login">
+        <div class="brand">
+          <h1>Hero Code</h1>
+          <p>وكيل البرمجة على كمبيوترك — من هاتفك</p>
+        </div>
+        ${loginHint()}
+        ${state.loginError ? `<div class="err-box">${escapeHtml(state.loginError)}</div>` : ''}
+        <div class="lg-title">تسجيل الدخول أو إنشاء حساب بحساب Google</div>
+        <div class="lg-note">استخدم نفس حساب Google المسجّل به على الكمبيوتر.<br>أول مرة؟ يتم إنشاء الحساب وربطه تلقائياً.</div>
+        <button class="btn-google" type="button" id="lg-google"><span class="g-mark">G</span><span>تسجيل الدخول بحساب Google</span></button>
+        <button class="btn-ghost" type="button" id="lg-use-pass">الدخول بكلمة المرور بدلاً من ذلك</button>
+        ${changeServerLink()}
+      </div>`;
+      const gbtn = document.getElementById('lg-google');
+      if (gbtn) {
+        gbtn.addEventListener('click', () => {
+          try {
+            window.HeroApp.signInWithGoogle();
+          } catch (e) {
+            state.loginError = 'تعذّر فتح تسجيل الدخول بحساب Google';
+            renderLogin();
+          }
+        });
+      }
+      const sw = document.getElementById('lg-use-pass');
+      if (sw) {
+        sw.addEventListener('click', () => {
+          state.showPasswordForm = true;
+          renderLogin();
+        });
+      }
+      const c1 = document.getElementById('change-server');
+      if (c1) c1.addEventListener('click', () => window.HeroApp.changeServer());
+      return;
+    }
     app.innerHTML = `<div class="login">
       <div class="brand">
         <h1>Hero Code</h1>
         <p>وكيل البرمجة على كمبيوترك — من هاتفك</p>
       </div>
-      ${
-        state.needsSetup
-          ? '<div class="hint-box">لم يُنشأ حساب بعد. افتح Hero Code على الكمبيوتر ← الإعدادات ← <b>الهاتف (التحكم عن بُعد)</b> ← اربط الهاتف ببريدك وكلمة مرور، ثم سجّل الدخول هنا بنفس البريد الإلكتروني.</div>'
-          : ''
-      }
+      ${loginHint()}
       ${state.loginError ? `<div class="err-box">${escapeHtml(state.loginError)}</div>` : ''}
       <div>
         <label for="lg-user">البريد الإلكتروني</label>
@@ -371,6 +514,7 @@
         <input id="lg-pass" type="password" autocomplete="current-password" placeholder="كلمة المرور" />
       </div>
       <button class="btn-primary" type="button" id="lg-btn">تسجيل الدخول</button>
+      ${nativeGoogle ? '<button class="btn-ghost" type="button" id="lg-use-google">الدخول بحساب Google</button>' : ''}
       ${changeServerLink()}
     </div>`;
     const btn = document.getElementById('lg-btn');
@@ -388,11 +532,8 @@
       btn.textContent = 'جارٍ الدخول…';
       try {
         const r = await api('/api/login', { method: 'POST', body: { username: u, password: p } });
-        state.token = r.token;
-        state.username = r.displayName || r.username;
-        localStorage.setItem(TOKEN_KEY, r.token);
-        localStorage.setItem(USER_KEY, state.username);
         state.loginError = '';
+        applySession(r);
         await goList(false);
       } catch (err) {
         state.loginError = String((err && err.message) || err);
@@ -406,6 +547,13 @@
     user.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') pass.focus();
     });
+    const ug = document.getElementById('lg-use-google');
+    if (ug) {
+      ug.addEventListener('click', () => {
+        state.showPasswordForm = false;
+        renderLogin();
+      });
+    }
     const cs = document.getElementById('change-server');
     if (cs) cs.addEventListener('click', () => window.HeroApp.changeServer());
   }
@@ -426,6 +574,7 @@
       if (state.view === 'list') renderList(false);
     } catch (err) {
       if (state.view === 'list') toast(String((err && err.message) || err));
+      if (state.view !== 'list') return;
     }
     try {
       const me = await api('/api/me');
@@ -472,12 +621,21 @@
     document.getElementById('btn-new').addEventListener('click', newSession);
     document.getElementById('btn-refresh').addEventListener('click', () => goList(false));
     document.getElementById('btn-logout').addEventListener('click', async () => {
+      const b = heroBridge();
       try {
         await api('/api/logout', { method: 'POST', body: {} });
       } catch (e) {
         /* تجاهل */
       }
       clearSession();
+      if (b && typeof b.logout === 'function') {
+        try {
+          b.logout();
+          return;
+        } catch (e) {
+          /* تجاهل */
+        }
+      }
       showLogin('');
     });
     app.querySelectorAll('[data-open]').forEach((el) => {
@@ -534,7 +692,7 @@
       startPolling();
     } catch (err) {
       toast(String((err && err.message) || err));
-      goList(false);
+      if (state.view !== 'login') goList(false);
     }
   }
 
@@ -826,9 +984,27 @@
   (async function init() {
     history.replaceState({ view: 'list' }, '');
     if (!state.token) {
-      showLogin('');
+      const bs = bridgeGetSession();
+      if (bs && bs.token) {
+        state.token = bs.token;
+        state.username = bs.username || '';
+        localStorage.setItem(TOKEN_KEY, state.token);
+        localStorage.setItem(USER_KEY, state.username);
+      }
+    }
+    if (state.token) {
+      await goList(false);
       return;
     }
-    await goList(false);
+    if (hasGoogleToken()) {
+      const err = await exchangeGoogleToken();
+      if (!err) {
+        await goList(false);
+        return;
+      }
+      showLogin(err);
+      return;
+    }
+    showLogin('');
   })();
 })();
