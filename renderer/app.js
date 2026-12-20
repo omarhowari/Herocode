@@ -81,11 +81,8 @@
   };
   const MIC_ICON =
     '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>';
-  let logoSeq = 0;
-  const LOGO_SVG = (cls) => {
-    const u = 'hcLogo' + ++logoSeq;
-    return `<svg class="${cls}" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="${u}T" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b604e"/><stop offset=".55" stop-color="#053a31"/><stop offset="1" stop-color="#021817"/></linearGradient><linearGradient id="${u}G" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fae6a6"/><stop offset=".55" stop-color="#d3b370"/><stop offset="1" stop-color="#9b793f"/></linearGradient><radialGradient id="${u}I" cx=".35" cy=".3" r=".85"><stop offset="0" stop-color="#fffdf4"/><stop offset="1" stop-color="#e3d7bb"/></radialGradient><linearGradient id="${u}R" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ee2a3c"/><stop offset="1" stop-color="#ae0e23"/></linearGradient></defs><rect x="1.2" y="1.2" width="29.6" height="29.6" rx="7.2" fill="url(#${u}T)" stroke="url(#${u}G)" stroke-width=".9"/><path d="M10.9 8.5 L5.1 16 L10.9 23.5 M21.1 8.5 L26.9 16 L21.1 23.5" fill="none" stroke="url(#${u}G)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="5.2" fill="url(#${u}G)"/><circle cx="16" cy="16" r="4.8" fill="url(#${u}I)"/><polygon points="16,12.9 16.79,14.91 18.95,15.04 17.28,16.42 17.82,18.51 16,17.35 14.18,18.51 14.72,16.42 13.05,15.04 15.21,14.91" fill="url(#${u}R)"/></svg>`;
-  };
+  const LOGO_SVG = (cls) =>
+    `<img class="${cls}" src="../assets/icon.png" alt="" aria-hidden="true" draggable="false" />`;
 
   const SEND_ICON =
     '<svg viewBox="0 0 24 24" width="17" height="17" style="transform:scaleX(-1)" aria-hidden="true"><path fill="currentColor" d="M3.4 20.4l17.45-7.48a1 1 0 000-1.84L3.4 3.6a.993.993 0 00-1.39.91L2 9.12c0 .5.37.93.87.99L17 12 2.87 13.88c-.5.07-.87.5-.87 1l.01 4.61c0 .71.73 1.2 1.39.91z"/></svg>';

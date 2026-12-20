@@ -45,13 +45,8 @@ function encodePng(width, height, rgba) {
 
 const TILE = { x0: 10, y0: 10, x1: 246, y1: 246, r: 58 };
 const RIM = 3.4;
-
-// حرف H عريض بحواف دائرية
-const H_LEFT = [86, 74, 86, 182];
-const H_RIGHT = [170, 74, 170, 182];
-const H_BAR_R = 18;
-const H_MID = [86, 128, 170, 128];
-const H_MID_R = 15;
+const SHIELD_CX = 128;
+const SHIELD_CY = 132;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -78,23 +73,50 @@ function inRoundRect(x, y, x0, y0, x1, y1, r) {
   return dx * dx + dy * dy <= r * r;
 }
 
-function distSeg(px, py, ax, ay, bx, by) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const t = clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0, 1);
-  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+function quadAt(p0, p1, p2, t) {
+  const a = (1 - t) * (1 - t);
+  const b = 2 * (1 - t) * t;
+  const c = t * t;
+  return [a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]];
+}
+function cubicAt(p0, p1, p2, p3, t) {
+  const a = (1 - t) * (1 - t) * (1 - t);
+  const b = 3 * (1 - t) * (1 - t) * t;
+  const c = 3 * (1 - t) * t * t;
+  const d = t * t * t;
+  return [
+    a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+    a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+  ];
 }
 
-function inCapsule(x, y, seg, radius, grow = 0) {
-  return distSeg(x, y, seg[0], seg[1], seg[2], seg[3]) <= radius + grow;
+function buildShieldPoly(scale = 1) {
+  const pts = [];
+  const push = (p) => pts.push([SHIELD_CX + (p[0] - SHIELD_CX) * scale, SHIELD_CY + (p[1] - SHIELD_CY) * scale]);
+  push([70, 52]);
+  push([186, 52]);
+  for (let i = 0; i <= 10; i++) push(quadAt([186, 52], [196, 52], [196, 62], i / 10));
+  push([196, 118]);
+  for (let i = 0; i <= 22; i++) push(cubicAt([196, 118], [196, 158], [172, 186], [128, 210], i / 22));
+  for (let i = 0; i <= 22; i++) push(cubicAt([128, 210], [84, 186], [60, 158], [60, 118], i / 22));
+  push([60, 62]);
+  for (let i = 0; i <= 10; i++) push(quadAt([60, 62], [60, 52], [70, 52], i / 10));
+  return pts;
 }
 
-function inH(x, y, grow = 0) {
-  return (
-    inCapsule(x, y, H_LEFT, H_BAR_R, grow) ||
-    inCapsule(x, y, H_RIGHT, H_BAR_R, grow) ||
-    inCapsule(x, y, H_MID, H_MID_R, grow)
-  );
+const SHIELD_SCALE = 1.08;
+const SHIELD = buildShieldPoly(SHIELD_SCALE);
+const SHIELD_INNER = buildShieldPoly(SHIELD_SCALE * 0.84);
+const SHIELD_GLINT = buildShieldPoly(SHIELD_SCALE * 0.9);
+
+function inPoly(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i];
+    const [xj, yj] = pts[j];
+    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
 }
 
 function makeStar(cx, cy, outer, inner) {
@@ -107,18 +129,8 @@ function makeStar(cx, cy, outer, inner) {
   return pts;
 }
 
-function inPoly(px, py, pts) {
-  let inside = false;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const [xi, yi] = pts[i];
-    const [xj, yj] = pts[j];
-    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
-}
-
-const STAR = makeStar(128, 128, 24.5, 10.6);
-const STAR_SHADOW = makeStar(128, 130.4, 24.5, 10.6);
+const STAR = makeStar(SHIELD_CX, 126, 40.5, 17.2);
+const STAR_SHADOW = makeStar(SHIELD_CX, 128.8, 40.5, 17.2);
 
 function tileColor(x, y) {
   const diag = clamp((x - TILE.x0 + (y - TILE.y0)) / 472, 0, 1);
@@ -145,18 +157,15 @@ function goldColor(x, y, brightness = 1) {
   return mul(col, brightness);
 }
 
-function hEdgeShade(x, y) {
-  const d = Math.min(
-    distSeg(x, y, H_LEFT[0], H_LEFT[1], H_LEFT[2], H_LEFT[3]) - H_BAR_R,
-    distSeg(x, y, H_RIGHT[0], H_RIGHT[1], H_RIGHT[2], H_RIGHT[3]) - H_BAR_R,
-    distSeg(x, y, H_MID[0], H_MID[1], H_MID[2], H_MID[3]) - H_MID_R
-  );
-  if (d > -2.6) return 0.89;
-  return 1;
+function ivoryColor(x, y) {
+  const t = clamp(0.45 + ((x - 128) * 0.35 + (y - 128) * 0.5) / 120, 0, 1);
+  let c = lerp([255, 253, 245], [231, 218, 190], t);
+  if (inPoly(x, y, STAR_SHADOW) && !inPoly(x, y, STAR)) c = mul(c, 0.82);
+  return c;
 }
 
 function sampleColor(x, y) {
-  // الهوية: أخضر سوري غامق + ذهبي + نجمة حمراء على حرف H
+  // الهوية: درع البطل الذهبي بنجمة حمراء على خلفية سمرّدية
   if (!inRoundRect(x, y, TILE.x0, TILE.y0, TILE.x1, TILE.y1, TILE.r)) return null;
 
   const innerTile = inRoundRect(
@@ -172,19 +181,20 @@ function sampleColor(x, y) {
 
   let c = tileColor(x, y);
 
-  // ظل ناعم خلف الحرف والنجمة
-  if (inH(x, y + 5, 4.2) && !inH(x, y)) {
-    c = mul(c, 0.5);
-  }
+  // ظل ناعم خلف الدرع
+  if (inPoly(x, y + 6, SHIELD) && !inPoly(x, y, SHIELD)) c = mul(c, 0.48);
 
-  if (inH(x, y)) {
-    let col = goldColor(x, y, 1.06 * hEdgeShade(x, y));
-    if (inPoly(x, y, STAR_SHADOW) && !inPoly(x, y, STAR)) col = mul(col, 0.78);
-    if (inPoly(x, y, STAR)) {
-      const st = clamp((y - 104) / 48, 0, 1);
-      return round(lerp([244, 48, 65], [170, 13, 34], st));
+  if (inPoly(x, y, SHIELD)) {
+    if (inPoly(x, y, SHIELD_INNER)) {
+      let col = ivoryColor(x, y);
+      if (inPoly(x, y, SHIELD_INNER) && !inPoly(x, y, SHIELD_GLINT)) col = mul(col, 0.91);
+      if (inPoly(x, y, STAR)) {
+        const st = clamp((y - 96) / 60, 0, 1);
+        return round(lerp([244, 48, 65], [170, 13, 34], st));
+      }
+      return round(col);
     }
-    return round(col);
+    return round(goldColor(x, y, 1.04));
   }
 
   return round(c);

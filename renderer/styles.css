@@ -178,6 +178,8 @@ button {
   width: 19px;
   height: 19px;
   flex: none;
+  display: block;
+  object-fit: contain;
 }
 
 .tb-name {
@@ -616,6 +618,8 @@ button {
 .welcome-logo {
   width: 58px;
   height: 58px;
+  display: inline-block;
+  object-fit: contain;
   color: var(--accent);
   margin-bottom: 10px;
 }
