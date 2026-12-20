@@ -45,8 +45,6 @@ function encodePng(width, height, rgba) {
 
 const TILE = { x0: 10, y0: 10, x1: 246, y1: 246, r: 58 };
 const RIM = 3.4;
-const SHIELD_CX = 128;
-const SHIELD_CY = 132;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -73,6 +71,12 @@ function inRoundRect(x, y, x0, y0, x1, y1, r) {
   return dx * dx + dy * dy <= r * r;
 }
 
+function inEllipse(x, y, cx, cy, rx, ry) {
+  const dx = (x - cx) / rx;
+  const dy = (y - cy) / ry;
+  return dx * dx + dy * dy <= 1;
+}
+
 function quadAt(p0, p1, p2, t) {
   const a = (1 - t) * (1 - t);
   const b = 2 * (1 - t) * t;
@@ -89,25 +93,6 @@ function cubicAt(p0, p1, p2, p3, t) {
     a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
   ];
 }
-
-function buildShieldPoly(scale = 1) {
-  const pts = [];
-  const push = (p) => pts.push([SHIELD_CX + (p[0] - SHIELD_CX) * scale, SHIELD_CY + (p[1] - SHIELD_CY) * scale]);
-  push([70, 52]);
-  push([186, 52]);
-  for (let i = 0; i <= 10; i++) push(quadAt([186, 52], [196, 52], [196, 62], i / 10));
-  push([196, 118]);
-  for (let i = 0; i <= 22; i++) push(cubicAt([196, 118], [196, 158], [172, 186], [128, 210], i / 22));
-  for (let i = 0; i <= 22; i++) push(cubicAt([128, 210], [84, 186], [60, 158], [60, 118], i / 22));
-  push([60, 62]);
-  for (let i = 0; i <= 10; i++) push(quadAt([60, 62], [60, 52], [70, 52], i / 10));
-  return pts;
-}
-
-const SHIELD_SCALE = 1.08;
-const SHIELD = buildShieldPoly(SHIELD_SCALE);
-const SHIELD_INNER = buildShieldPoly(SHIELD_SCALE * 0.84);
-const SHIELD_GLINT = buildShieldPoly(SHIELD_SCALE * 0.9);
 
 function inPoly(px, py, pts) {
   let inside = false;
@@ -129,8 +114,90 @@ function makeStar(cx, cy, outer, inner) {
   return pts;
 }
 
-const STAR = makeStar(SHIELD_CX, 126, 40.5, 17.2);
-const STAR_SHADOW = makeStar(SHIELD_CX, 128.8, 40.5, 17.2);
+function sampleQuad(p0, p1, p2, n) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) pts.push(quadAt(p0, p1, p2, i / n));
+  return pts;
+}
+
+function distToSegment(px, py, a, b) {
+  const vx = b[0] - a[0];
+  const vy = b[1] - a[1];
+  const wx = px - a[0];
+  const wy = py - a[1];
+  const len2 = vx * vx + vy * vy;
+  const t = len2 > 0 ? clamp((wx * vx + wy * vy) / len2, 0, 1) : 0;
+  return Math.hypot(px - (a[0] + vx * t), py - (a[1] + vy * t));
+}
+
+function distToPolyline(px, py, pts) {
+  let d = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) d = Math.min(d, distToSegment(px, py, pts[i], pts[i + 1]));
+  return d;
+}
+
+function inStroke(px, py, pts, width) {
+  return distToPolyline(px, py, pts) <= width / 2;
+}
+
+/* ------------------------------ عناصر البطل ------------------------------ */
+
+// العباءة الحمراء خلف الكتفين
+function buildCape() {
+  const pts = [[100, 141]];
+  const seg = (fn, n) => {
+    for (let i = 1; i <= n; i++) pts.push(fn(i / n));
+  };
+  seg((t) => cubicAt([100, 141], [72, 132], [48, 152], [44, 196], t), 16);
+  seg((t) => cubicAt([44, 196], [40, 211], [48, 227], [66, 225], t), 12);
+  seg((t) => cubicAt([66, 225], [82, 238], [98, 235], [110, 227], t), 12);
+  seg((t) => quadAt([110, 227], [128, 238], [146, 227], t), 10);
+  seg((t) => cubicAt([146, 227], [158, 235], [174, 238], [190, 225], t), 12);
+  seg((t) => cubicAt([190, 225], [208, 227], [216, 211], [212, 196], t), 12);
+  seg((t) => cubicAt([212, 196], [208, 152], [184, 132], [156, 141], t), 16);
+  return pts;
+}
+const CAPE = buildCape();
+const CAPE_FOLDS = [
+  sampleQuad([82, 150], [64, 176], [52, 214], 14),
+  sampleQuad([174, 150], [192, 176], [204, 214], 14),
+];
+
+const TORSO = { x0: 62, y0: 148, x1: 194, y1: 228, r: 30 };
+function inTorso(x, y) {
+  return inRoundRect(x, y, TORSO.x0, TORSO.y0, TORSO.x1, TORSO.y1, TORSO.r);
+}
+function inTorsoCore(x, y) {
+  return inRoundRect(x, y, TORSO.x0 + 2.6, TORSO.y0 + 2.6, TORSO.x1 - 2.6, TORSO.y1 - 2.6, TORSO.r - 2.6);
+}
+
+function buildHair() {
+  const pts = [];
+  for (let i = 0; i <= 30; i++) {
+    const ang = (188 + (i / 30) * (352 - 188)) * (Math.PI / 180);
+    pts.push([128 + 36 * Math.cos(ang), 97 + 43 * Math.sin(ang)]);
+  }
+  const seg = (fn, n) => {
+    for (let i = 1; i <= n; i++) pts.push(fn(i / n));
+  };
+  seg((t) => quadAt([163.6, 91], [156, 82], [147, 83], t), 8);
+  seg((t) => quadAt([147, 83], [138, 90], [128, 87], t), 8);
+  seg((t) => quadAt([128, 87], [116, 80], [105, 85], t), 8);
+  seg((t) => quadAt([105, 85], [98, 88], [92.4, 91], t), 8);
+  return pts;
+}
+const HAIR = buildHair();
+
+const STAR = makeStar(128, 189, 18.5, 7.8);
+const STAR_SHADOW = makeStar(128, 191.6, 18.5, 7.8);
+
+const COLLAR_L = sampleQuad([110, 148], [119, 159], [128, 167], 8);
+const COLLAR_R = sampleQuad([146, 148], [137, 159], [128, 167], 8);
+
+const BROW_L = sampleQuad([104.5, 95], [112, 90.5], [121.5, 95.5], 10);
+const BROW_R = sampleQuad([134.5, 95.5], [144, 90.5], [151.5, 95], 10);
+const SMILE = sampleQuad([117.5, 121.5], [128, 131.5], [138.5, 121.5], 14);
+const NOSE = sampleQuad([127.5, 109.5], [130, 114], [126.8, 116.6], 8);
 
 function tileColor(x, y) {
   const diag = clamp((x - TILE.x0 + (y - TILE.y0)) / 472, 0, 1);
@@ -148,24 +215,47 @@ function tileColor(x, y) {
   return c;
 }
 
-function goldColor(x, y, brightness = 1) {
-  const t = clamp((y - TILE.y0) / (TILE.y1 - TILE.y0), 0, 1);
-  const a = [255, 240, 186];
-  const b = [222, 188, 113];
-  const c = [158, 122, 61];
-  const col = t < 0.46 ? lerp(a, b, t / 0.46) : lerp(b, c, (t - 0.46) / 0.54);
-  return mul(col, brightness);
+function goldColor(x, y) {
+  const t = clamp((y - 146) / 86, 0, 1);
+  const a = [255, 241, 190];
+  const b = [226, 190, 112];
+  const c = [160, 120, 56];
+  let col = t < 0.44 ? lerp(a, b, t / 0.44) : lerp(b, c, (t - 0.44) / 0.56);
+  const sheen = Math.exp(-Math.pow((x - 100) / 24, 2)) * 0.14;
+  col = add(col, [255, 250, 230].map((v) => v * sheen));
+  col = mul(col, 1 - clamp((x - 128) / 64, 0, 1) * 0.12);
+  return col;
 }
 
-function ivoryColor(x, y) {
-  const t = clamp(0.45 + ((x - 128) * 0.35 + (y - 128) * 0.5) / 120, 0, 1);
-  let c = lerp([255, 253, 245], [231, 218, 190], t);
-  if (inPoly(x, y, STAR_SHADOW) && !inPoly(x, y, STAR)) c = mul(c, 0.82);
+function skinColor(x, y) {
+  const t = clamp(0.42 + ((x - 128) * 0.3 + (y - 102) * 0.55) / 80, 0, 1);
+  let c = lerp([255, 236, 208], [222, 178, 140], t);
+  const glow = Math.exp(-(Math.pow(x - 118, 2) + Math.pow(y - 94, 2)) / (2 * 22 * 22));
+  c = add(c, [255, 255, 255].map((v) => v * glow * 0.1));
+  return c;
+}
+
+function capeColor(x, y) {
+  const t = clamp((y - 140) / 96, 0, 1);
+  let c = lerp([242, 48, 62], [148, 12, 30], t);
+  for (let i = 0; i < CAPE_FOLDS.length; i++) {
+    const d = distToPolyline(x, y, CAPE_FOLDS[i]);
+    c = mul(c, 0.82 + 0.18 * clamp((d - 2) / 10, 0, 1));
+  }
+  const sheen = Math.exp(-Math.pow((x - 56) / 14, 2)) * 0.16 * clamp((y - 146) / 40, 0, 1);
+  c = add(c, [255, 140, 140].map((v) => v * sheen));
+  return c;
+}
+
+function hairColor(x, y) {
+  const sheen = clamp(1 - Math.hypot(x - 110, y - 76) / 42, 0, 1);
+  let c = lerp([28, 24, 34], [68, 56, 68], sheen * 0.7);
+  c = lerp(c, [36, 28, 36], clamp((y - 74) / 24, 0, 1));
   return c;
 }
 
 function sampleColor(x, y) {
-  // الهوية: درع البطل الذهبي بنجمة حمراء على خلفية سمرّدية
+  // الهوية: البطل نفسه — وجه وعباءة حمراء وصدر ذهبي بنجمة حمراء
   if (!inRoundRect(x, y, TILE.x0, TILE.y0, TILE.x1, TILE.y1, TILE.r)) return null;
 
   const innerTile = inRoundRect(
@@ -177,25 +267,64 @@ function sampleColor(x, y) {
     TILE.y1 - RIM,
     TILE.r - RIM
   );
-  if (!innerTile) return round(goldColor(x, y, 0.95));
+  if (!innerTile) return round(goldColor(x, y).map((v) => v * 0.95));
 
   let c = tileColor(x, y);
 
-  // ظل ناعم خلف الدرع
-  if (inPoly(x, y + 6, SHIELD) && !inPoly(x, y, SHIELD)) c = mul(c, 0.48);
+  if (inPoly(x, y, CAPE)) c = capeColor(x, y);
 
-  if (inPoly(x, y, SHIELD)) {
-    if (inPoly(x, y, SHIELD_INNER)) {
-      let col = ivoryColor(x, y);
-      if (inPoly(x, y, SHIELD_INNER) && !inPoly(x, y, SHIELD_GLINT)) col = mul(col, 0.91);
-      if (inPoly(x, y, STAR)) {
-        const st = clamp((y - 96) / 60, 0, 1);
-        return round(lerp([244, 48, 65], [170, 13, 34], st));
-      }
-      return round(col);
-    }
-    return round(goldColor(x, y, 1.04));
+  // الرقبة
+  if (inRoundRect(x, y, 115, 126, 141, 156, 9)) {
+    const shade = clamp((144 - y) / 12, 0, 1);
+    let nc = skinColor(x, y);
+    nc = mul(nc, 0.88 - shade * 0.14);
+    c = nc;
   }
+
+  // الجذع الذهبي
+  if (inTorso(x, y)) {
+    let gc = goldColor(x, y);
+    if (inPoly(x, y + 2.6, STAR) && !inPoly(x, y, STAR)) gc = mul(gc, 0.76);
+    if (!inTorsoCore(x, y)) gc = mul(gc, 0.88);
+    if (inStroke(x, y, COLLAR_L, 3.4) || inStroke(x, y, COLLAR_R, 3.4)) {
+      return round(lerp([10, 68, 55], [4, 38, 33], clamp((y - 148) / 20, 0, 1)));
+    }
+    if (inPoly(x, y, STAR)) {
+      const st = clamp((y - 170) / 38, 0, 1);
+      return round(lerp([248, 54, 70], [166, 12, 32], st));
+    }
+    return round(gc);
+  }
+
+  // الأذنان ثم الرأس
+  const earL = inEllipse(x, y, 94.5, 107, 6.5, 8.5);
+  const earR = inEllipse(x, y, 161.5, 107, 6.5, 8.5);
+  if (earL || earR) {
+    let ec = skinColor(x, y);
+    ec = mul(ec, earL ? 0.86 : 0.8);
+    if (inEllipse(x, y, earL ? 95.5 : 160.5, 107, 3, 4.6)) ec = mul(ec, 0.86);
+    return round(ec);
+  }
+
+  if (inEllipse(x, y, 128, 102, 32, 36)) {
+    let sc = skinColor(x, y);
+    if (inPoly(x, y, HAIR)) return round(hairColor(x, y));
+    if (inStroke(x, y, BROW_L, 3.1) || inStroke(x, y, BROW_R, 3.1)) {
+      return round([38, 28, 34]);
+    }
+    if (inEllipse(x, y, 113.5, 107, 4.4, 5.6) || inEllipse(x, y, 142.5, 107, 4.4, 5.6)) {
+      if (inEllipse(x, y, 112, 105.2, 1.7, 1.9) || inEllipse(x, y, 141, 105.2, 1.7, 1.9)) {
+        return round([255, 255, 255]);
+      }
+      return round([24, 32, 38]);
+    }
+    if (inStroke(x, y, SMILE, 2.7)) return round([108, 50, 42]);
+    if (inStroke(x, y, NOSE, 1.7)) return round(lerp(sc, [188, 140, 108], 0.55));
+    return round(sc);
+  }
+
+  // خصلات الشعر تلسع فوق الجبهة خارج حدود الوجه
+  if (inPoly(x, y, HAIR)) return round(hairColor(x, y));
 
   return round(c);
 }
