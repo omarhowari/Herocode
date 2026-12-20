@@ -1,7 +1,7 @@
 {
   "name": "hero-code",
   "productName": "Hero Code",
-  "version": "1.3.17",
+  "version": "1.3.18",
   "description": "Hero Code — وكيل برمجة عربي بهوية سورية مع نماذج مجانية ومدعوم بأي مزوّد",
   "main": "src/main.js",
   "updateFeed": "https://github.com/omarhowari/Herocode/releases/latest/download/update.json",
