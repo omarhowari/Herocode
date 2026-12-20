@@ -45,12 +45,13 @@ function encodePng(width, height, rgba) {
 
 const TILE = { x0: 10, y0: 10, x1: 246, y1: 246, r: 58 };
 const RIM = 3.4;
-const MED = { cx: 128, cy: 128, ring: 42, inner: 38.4 };
-const BRACKET_HALF = 8.6;
-const BRACKETS = [
-  [[87, 68], [41, 128], [87, 188]],
-  [[169, 68], [215, 128], [169, 188]],
-];
+
+// حرف H عريض بحواف دائرية
+const H_LEFT = [86, 74, 86, 182];
+const H_RIGHT = [170, 74, 170, 182];
+const H_BAR_R = 18;
+const H_MID = [86, 128, 170, 128];
+const H_MID_R = 15;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -84,24 +85,16 @@ function distSeg(px, py, ax, ay, bx, by) {
   return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
 
-function inPoly(px, py, pts) {
-  let inside = false;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const [xi, yi] = pts[i];
-    const [xj, yj] = pts[j];
-    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
+function inCapsule(x, y, seg, radius, grow = 0) {
+  return distSeg(x, y, seg[0], seg[1], seg[2], seg[3]) <= radius + grow;
 }
 
-function inBracket(x, y, grow = 0) {
-  const r = BRACKET_HALF + grow;
-  for (const poly of BRACKETS) {
-    for (let i = 0; i < poly.length - 1; i++) {
-      if (distSeg(x, y, poly[i][0], poly[i][1], poly[i + 1][0], poly[i + 1][1]) <= r) return true;
-    }
-  }
-  return false;
+function inH(x, y, grow = 0) {
+  return (
+    inCapsule(x, y, H_LEFT, H_BAR_R, grow) ||
+    inCapsule(x, y, H_RIGHT, H_BAR_R, grow) ||
+    inCapsule(x, y, H_MID, H_MID_R, grow)
+  );
 }
 
 function makeStar(cx, cy, outer, inner) {
@@ -113,19 +106,30 @@ function makeStar(cx, cy, outer, inner) {
   }
   return pts;
 }
-const STAR = makeStar(MED.cx, MED.cy, 25.2, 10.9);
-const STAR_SHADOW = makeStar(MED.cx, MED.cy + 2.2, 25.2, 10.9);
+
+function inPoly(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i];
+    const [xj, yj] = pts[j];
+    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+const STAR = makeStar(128, 128, 24.5, 10.6);
+const STAR_SHADOW = makeStar(128, 130.4, 24.5, 10.6);
 
 function tileColor(x, y) {
-  const diag = clamp(((x - TILE.x0) + (y - TILE.y0)) / 472, 0, 1);
-  const top = [11, 96, 78];
+  const diag = clamp((x - TILE.x0 + (y - TILE.y0)) / 472, 0, 1);
+  const top = [12, 102, 82];
   const mid = [5, 58, 48];
   const bot = [2, 24, 23];
   let c = diag < 0.55 ? lerp(top, mid, diag / 0.55) : lerp(mid, bot, (diag - 0.55) / 0.45);
-  const gd = Math.hypot(x - 94, y - 70);
-  const glow = Math.exp(-(gd * gd) / (2 * 92 * 92)) * 0.5;
+  const gd = Math.hypot(x - 96, y - 72);
+  const glow = Math.exp(-(gd * gd) / (2 * 90 * 90)) * 0.45;
   c = add(c, mul([22, 138, 110], glow));
-  const sheen = Math.exp(-Math.pow((x * 0.62 + y * 0.78 - 118) / 38, 2)) * 0.055;
+  const sheen = Math.exp(-Math.pow((x * 0.62 + y * 0.78 - 118) / 36, 2)) * 0.055;
   c = add(c, [255, 255, 255].map((v) => v * sheen));
   const vd = Math.hypot((x - 128) / 132, (y - 126) / 132);
   if (vd > 0.84) c = mul(c, 1 - (vd - 0.84) * 0.5);
@@ -133,16 +137,26 @@ function tileColor(x, y) {
 }
 
 function goldColor(x, y, brightness = 1) {
-  const t = clamp(((x - TILE.x0) + (y - TILE.y0)) / 472, 0, 1);
-  const a = [250, 230, 166];
-  const b = [211, 179, 112];
-  const c = [155, 121, 63];
-  const col = t < 0.5 ? lerp(a, b, t / 0.5) : lerp(b, c, (t - 0.5) / 0.5);
+  const t = clamp((y - TILE.y0) / (TILE.y1 - TILE.y0), 0, 1);
+  const a = [255, 240, 186];
+  const b = [222, 188, 113];
+  const c = [158, 122, 61];
+  const col = t < 0.46 ? lerp(a, b, t / 0.46) : lerp(b, c, (t - 0.46) / 0.54);
   return mul(col, brightness);
 }
 
+function hEdgeShade(x, y) {
+  const d = Math.min(
+    distSeg(x, y, H_LEFT[0], H_LEFT[1], H_LEFT[2], H_LEFT[3]) - H_BAR_R,
+    distSeg(x, y, H_RIGHT[0], H_RIGHT[1], H_RIGHT[2], H_RIGHT[3]) - H_BAR_R,
+    distSeg(x, y, H_MID[0], H_MID[1], H_MID[2], H_MID[3]) - H_MID_R
+  );
+  if (d > -2.6) return 0.89;
+  return 1;
+}
+
 function sampleColor(x, y) {
-  // الهوية: أخضر سوري غامق + ذهبي + وسام عاجي يحمل نجمة حمراء
+  // الهوية: أخضر سوري غامق + ذهبي + نجمة حمراء على حرف H
   if (!inRoundRect(x, y, TILE.x0, TILE.y0, TILE.x1, TILE.y1, TILE.r)) return null;
 
   const innerTile = inRoundRect(
@@ -154,35 +168,23 @@ function sampleColor(x, y) {
     TILE.y1 - RIM,
     TILE.r - RIM
   );
-  let c = tileColor(x, y);
-
   if (!innerTile) return round(goldColor(x, y, 0.95));
 
-  // ظل ناعم خلف الأقواس والوسام
-  const dxm = x - MED.cx;
-  const dym = y - MED.cy;
-  const dMed = Math.hypot(dxm, dym);
-  if ((inBracket(x, y + 5, 4.5) && !inBracket(x, y)) || (Math.hypot(x - MED.cx, y - MED.cy - 5) <= MED.ring + 4 && dMed > MED.ring)) {
-    c = mul(c, 0.52);
+  let c = tileColor(x, y);
+
+  // ظل ناعم خلف الحرف والنجمة
+  if (inH(x, y + 5, 4.2) && !inH(x, y)) {
+    c = mul(c, 0.5);
   }
 
-  // الأقواس الذهبية < >
-  if (inBracket(x, y)) return round(goldColor(x, y, 1.08));
-
-  // إطار الوسام الذهبي
-  if (dMed <= MED.ring && dMed > MED.inner) return round(goldColor(x, y, 0.9));
-
-  // الوسام العاجي
-  if (dMed <= MED.inner) {
-    const t = clamp(0.45 + (dxm * 0.35 + dym * 0.5) / (MED.inner * 1.7), 0, 1);
-    let ivory = lerp([255, 252, 240], [227, 215, 187], t);
-    if (dMed > MED.inner - 3) ivory = mul(ivory, 0.92);
-    if (inPoly(x, y, STAR_SHADOW) && !inPoly(x, y, STAR)) ivory = mul(ivory, 0.82);
+  if (inH(x, y)) {
+    let col = goldColor(x, y, 1.06 * hEdgeShade(x, y));
+    if (inPoly(x, y, STAR_SHADOW) && !inPoly(x, y, STAR)) col = mul(col, 0.78);
     if (inPoly(x, y, STAR)) {
-      const st = clamp((y - 102) / 52, 0, 1);
-      return round(lerp([238, 42, 60], [174, 14, 35], st));
+      const st = clamp((y - 104) / 48, 0, 1);
+      return round(lerp([244, 48, 65], [170, 13, 34], st));
     }
-    return round(ivory);
+    return round(col);
   }
 
   return round(c);
