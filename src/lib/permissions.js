@@ -146,6 +146,7 @@ function sanitizeRules(raw) {
 
 function ruleMatches(scope, rule, broadCommand = false) {
   if (!scope || !rule || rule.kind !== scope.kind) return false;
+  if (rule.match === '*') return true;
   if (scope.kind === 'command') {
     if (String(scope.cwd || '') !== String(rule.cwd || '')) return false;
     const a = normalizeCommand(scope.match);

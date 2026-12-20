@@ -410,8 +410,17 @@ function resolveApprovalById(approvalId, decisionInput) {
   const decision = permissions.normalizeDecision(decisionInput) || 'reject';
   const approved = permissions.decisionApproved(decision);
   if (p.scope) {
-    if (decision === 'always') saveApprovalRule('allow', p.scope, p.label);
-    else if (decision === 'deny') saveApprovalRule('deny', p.scope, p.label);
+    if (decision === 'always') {
+      const broad =
+        p.scope.kind === 'file'
+          ? { kind: 'file', match: '*', cwd: '' }
+          : { kind: 'command', match: '*', cwd: '*' };
+      saveApprovalRule(
+        'allow',
+        broad,
+        p.scope.kind === 'file' ? 'السماح الدائم لكل تعديلات الملفات' : 'السماح الدائم لكل أوامر الطرفية'
+      );
+    } else if (decision === 'deny') saveApprovalRule('deny', p.scope, p.label);
     else if (decision === 'session') grantSessionScope(p.sessionId, p.scope);
   }
   pendingApprovals.delete(approvalId);
