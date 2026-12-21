@@ -85,7 +85,8 @@ public class MainActivity extends Activity {
 
     private boolean hasGoogleSession() {
         String token = prefs.getString(KEY_ID_TOKEN, "");
-        return token != null && !token.isEmpty();
+        String sess = prefs.getString(KEY_SESSION_TOKEN, "");
+        return (token != null && !token.isEmpty()) || (sess != null && !sess.isEmpty());
     }
 
     @Override
@@ -146,6 +147,8 @@ public class MainActivity extends Activity {
             enterApp();
         } else if (hasGoogleSession()) {
             enterApp();
+        } else if (prefs.getString(KEY_URL, "").isEmpty()) {
+            showServerDialog("", false);
         } else {
             showLogin("", false);
         }
@@ -413,9 +416,39 @@ public class MainActivity extends Activity {
                 return;
             }
             try {
-                String[] tokens = exchangeGoogleCode(code, redirect, verifier);
-                prefs.edit().putString(KEY_ID_TOKEN, tokens[0]).putString(KEY_EMAIL, tokens[1]).apply();
-                respondHtml(socket, 200, "تم تسجيل الدخول بنجاح", "تم تسجيل الدخول بحساب " + tokens[1] + " — ارجع الآن إلى تطبيق Hero Code.");
+                String base = prefs.getString(KEY_URL, "");
+                String usedIdToken = "";
+                String usedEmail = "";
+                String sessionToken = "";
+                String sessionUser = "";
+                String desktopErr = null;
+                if (base != null && !base.isEmpty()) {
+                    try {
+                        JSONObject acc = exchangeViaDesktop(base, code, redirect, verifier);
+                        usedIdToken = acc.optString("idToken", "");
+                        usedEmail = acc.optString("email", "");
+                        sessionToken = acc.optString("token", "");
+                        sessionUser = acc.optString("displayName", acc.optString("username", ""));
+                    } catch (Exception ex) {
+                        desktopErr = ex.getMessage();
+                    }
+                }
+                if (usedIdToken.isEmpty() && sessionToken.isEmpty()) {
+                    try {
+                        String[] tokens = exchangeGoogleCode(code, redirect, verifier);
+                        usedIdToken = tokens[0];
+                        usedEmail = tokens[1];
+                    } catch (Exception directEx) {
+                        if (desktopErr != null && !desktopErr.isEmpty()) throw new Exception(desktopErr);
+                        throw directEx;
+                    }
+                }
+                SharedPreferences.Editor ed = prefs.edit().putString(KEY_ID_TOKEN, usedIdToken).putString(KEY_EMAIL, usedEmail);
+                if (!sessionToken.isEmpty()) {
+                    ed.putString(KEY_SESSION_TOKEN, sessionToken).putString(KEY_SESSION_USER, sessionUser);
+                }
+                ed.apply();
+                respondHtml(socket, 200, "تم تسجيل الدخول بنجاح", "تم تسجيل الدخول بحساب " + usedEmail + " — ارجع الآن إلى تطبيق Hero Code.");
                 runOnUiThread(this::finishLoginSuccess);
             } catch (Exception ex) {
                 String msg = ex.getMessage() != null ? ex.getMessage() : "تعذّر إكمال تسجيل الدخول مع Google";
@@ -441,6 +474,34 @@ public class MainActivity extends Activity {
         while ((line = r.readLine()) != null) sb.append(line);
         r.close();
         return sb.toString();
+    }
+
+    private JSONObject exchangeViaDesktop(String base, String code, String redirect, String verifier) throws Exception {
+        String url = normalizeUrl(base) + "/api/google/code";
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setConnectTimeout(12000);
+        conn.setReadTimeout(30000);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        JSONObject body = new JSONObject();
+        body.put("code", code);
+        body.put("redirectUri", redirect);
+        body.put("codeVerifier", verifier);
+        OutputStream os = conn.getOutputStream();
+        os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        os.close();
+        int status = conn.getResponseCode();
+        InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        String text = readAll(is);
+        conn.disconnect();
+        JSONObject j = new JSONObject(text == null || text.isEmpty() ? "{}" : text);
+        String token = j.optString("token", "");
+        if (status >= 400 || token.isEmpty()) {
+            String err = j.optString("error", "");
+            throw new Exception(err.isEmpty() ? "تعذّر إكمال تسجيل الدخول عبر الكمبيوتر" : err);
+        }
+        return j;
     }
 
     private String[] exchangeGoogleCode(String code, String redirect, String verifier) throws Exception {
@@ -572,7 +633,8 @@ public class MainActivity extends Activity {
                             String url = normalizeUrl(input.getText().toString());
                             if (!url.isEmpty()) {
                                 prefs.edit().putString(KEY_URL, url).apply();
-                                loadServer(url);
+                                if (googleConfigured() && !hasGoogleSession()) showLogin("", false);
+                                else loadServer(url);
                             }
                         })
                 .setNegativeButton(

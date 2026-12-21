@@ -39,6 +39,53 @@ function tokenInfoUrl(idToken) {
   return u.toString();
 }
 
+function googleTokenEndpoint() {
+  return process.env.HERO_TEST_GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+}
+
+// تبادل رمز التفويض مع Google من الكمبيوتر (الهاتف قد يفشل في الوصول إلى oauth2.googleapis.com)
+async function exchangeGoogleCodeForTokens({ code, redirectUri, codeVerifier }) {
+  const cid = googleClientId();
+  const secret = googleClientSecret();
+  if (!cid || !secret) return { error: 'تسجيل الدخول بحساب Google غير مفعّل على الكمبيوتر', code: 400 };
+  const redirect = String(redirectUri || '');
+  if (!/^http:\/\/127\.0\.0\.1:\d{1,5}\/callback$/.test(redirect)) {
+    return { error: 'طلب تسجيل دخول غير صالح', code: 400 };
+  }
+  const c = String(code || '').trim();
+  const v = String(codeVerifier || '').trim();
+  if (!c || c.length > 4000 || v.length < 20 || v.length > 300) {
+    return { error: 'طلب تسجيل دخول غير صالح', code: 400 };
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 15000);
+  try {
+    const res = await fetch(googleTokenEndpoint(), {
+      method: 'POST',
+      signal: ac.signal,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: c,
+        client_id: cid,
+        client_secret: secret,
+        redirect_uri: redirect,
+        grant_type: 'authorization_code',
+        code_verifier: v,
+      }).toString(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.id_token) {
+      const desc = data.error_description || data.error || 'رفض خادم Google الطلب';
+      return { error: `فشل تسجيل الدخول مع Google: ${desc}`, code: 400 };
+    }
+    return { idToken: String(data.id_token) };
+  } catch {
+    return { error: 'تعذّر الاتصال بخادم Google من الكمبيوتر — تحقق من الإنترنت', code: 502 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function sha256(s) {
   return crypto.createHash('sha256').update(String(s)).digest('hex');
 }
@@ -633,6 +680,26 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
       const r = await loginWithGoogle(body.idToken);
       if (r.error) return json(res, r.code || 400, { error: r.error });
       return json(res, 200, { token: r.token, username: r.username, email: r.email, displayName: r.displayName, version });
+    }
+
+    if (p === '/api/google/code' && method === 'POST') {
+      const body = await readBody(req);
+      const ex = await exchangeGoogleCodeForTokens({
+        code: body.code,
+        redirectUri: body.redirectUri,
+        codeVerifier: body.codeVerifier,
+      });
+      if (ex.error) return json(res, ex.code || 400, { error: ex.error });
+      const r = await loginWithGoogle(ex.idToken);
+      if (r.error) return json(res, r.code || 400, { error: r.error });
+      return json(res, 200, {
+        token: r.token,
+        username: r.username,
+        email: r.email,
+        displayName: r.displayName,
+        version,
+        idToken: ex.idToken,
+      });
     }
 
     if (p === '/api/login' && method === 'POST') {
