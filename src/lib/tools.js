@@ -5,6 +5,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { writeWorkbook, readWorkbook, normalizeSheets } = require('./xlsx');
 const { isDocx, extractDocxText } = require('./docx');
+const { isPdf, extractPdfBuffer } = require('./pdf');
 
 const IGNORE_DIRS = new Set([
   'node_modules',
@@ -64,7 +65,7 @@ const TOOL_DEFS = [
     function: {
       name: 'read_file',
       description:
-        'Read a text file or a Word document (.docx). Word files are extracted to text/markdown tables automatically. Output lines are prefixed with line numbers like "00012| ". Accepts paths relative to the workspace or any absolute path the user gave. Use offset and limit for large files.',
+        'Read a text file, a Word document (.docx/.docm) or a PDF (.pdf). Word files are converted to text/markdown tables and PDF files are extracted to text with table rows/cells preserved (cells separated by " | "). Output lines are prefixed with line numbers like "00012| ". Accepts paths relative to the workspace or any absolute path the user gave. Use offset and limit for large files.',
       parameters: {
         type: 'object',
         properties: {
@@ -148,7 +149,7 @@ const TOOL_DEFS = [
     function: {
       name: 'write_xlsx',
       description:
-        'Create a real Excel (.xlsx) workbook (in the workspace or at an absolute path the user gave) from structured rows. Use it whenever the user wants data as an Excel file (invoices, receipts, tables, lists, reports, data extracted from images or handwriting). The file opens in Microsoft Excel / LibreOffice / Google Sheets. Requires user approval. Arabic sheets are right-to-left by default.',
+        'Create a real Excel (.xlsx) workbook (in the workspace or at an absolute path the user gave) from structured rows. Use it whenever the user wants data as an Excel file (invoices, receipts, tables, lists, reports, PDF statements, data extracted from images or handwriting). Supports multi-sheet workbooks via the sheets parameter. The file opens in Microsoft Excel / LibreOffice / Google Sheets. Requires user approval. Arabic sheets are right-to-left by default.',
       parameters: {
         type: 'object',
         properties: {
@@ -311,8 +312,15 @@ async function readFile(workspace, args) {
   const st = await fsp.stat(target);
   if (st.isDirectory()) throw new Error('المسار مجلد وليس ملفاً. استخدم list_files لعرض المحتويات.');
   const docx = isDocx(target);
-  if (st.size > (docx ? 25 * 1024 * 1024 : MAX_READ_BYTES)) throw new Error('الملف كبير جداً. استخدم grep_search أو run_command.');
-  const text = docx ? extractDocxText(await fsp.readFile(target)) : await fsp.readFile(target, 'utf8');
+  const pdf = isPdf(target);
+  if (st.size > (docx || pdf ? 60 * 1024 * 1024 : MAX_READ_BYTES)) throw new Error('الملف كبير جداً. استخدم grep_search أو run_command.');
+  let text;
+  if (docx) text = extractDocxText(await fsp.readFile(target));
+  else if (pdf) {
+    const res = await extractPdfBuffer(await fsp.readFile(target), { maxChars: 400000 });
+    if (res.empty) throw new Error('ملف PDF بلا نص قابل للاستخراج (قد يكون صفحات ممسوحة) — اطلب من المستخدم صوراً للصفحات لقراءتها بالرؤية.');
+    text = res.text;
+  } else text = await fsp.readFile(target, 'utf8');
   const lines = text.split(/\r?\n/);
   const offset = Math.max(1, parseInt(args.offset, 10) || 1);
   const limit = Math.min(500, Math.max(1, parseInt(args.limit, 10) || 300));

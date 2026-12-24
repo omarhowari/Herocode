@@ -93,8 +93,8 @@ function optimizeAttachments(list) {
   });
 }
 
-function readAttachmentFiles(paths) {
-  return optimizeAttachments(readAttachments(paths, store.getSettings().workspace));
+async function readAttachmentFiles(paths) {
+  return optimizeAttachments(await readAttachments(paths, store.getSettings().workspace));
 }
 
 /* الملفات الناتجة تُحل بالنسبة لمجلد المشروع، أو مساراً مطلقاً اختاره المستخدم، أو مجلد المخرجات الافتراضي إن تغيّر المجلد بعد إنشاء الملف */
@@ -264,22 +264,35 @@ ipcMain.handle('dialog:pickFolder', async () => {
 ipcMain.handle('dialog:pickFiles', async () => {
   const win = BrowserWindow.getFocusedWindow() || mainWindow;
   const res = await dialog.showOpenDialog(win, {
-    title: 'أرفق ملفات للمحادثة',
+    title: 'أرفق ملفات للمحادثة (PDF أو Word أو صور أو نصوص)',
     buttonLabel: 'إرفاق',
     properties: ['openFile', 'multiSelections'],
     filters: [
       { name: 'كل الملفات', extensions: ['*'] },
-      { name: 'برمجية ونصوص', extensions: ['js', 'ts', 'tsx', 'jsx', 'py', 'go', 'rs', 'java', 'c', 'cpp', 'cs', 'php', 'html', 'css', 'json', 'md', 'txt', 'yml', 'yaml', 'sh', 'ps1', 'sql'] },
+      { name: 'مستندات PDF', extensions: ['pdf'] },
+      { name: 'مستندات Word', extensions: ['docx', 'docm'] },
       { name: 'صور', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] },
+      { name: 'برمجية ونصوص', extensions: ['js', 'ts', 'tsx', 'jsx', 'py', 'go', 'rs', 'java', 'c', 'cpp', 'cs', 'php', 'html', 'css', 'json', 'md', 'txt', 'csv', 'yml', 'yaml', 'sh', 'ps1', 'sql'] },
     ],
   });
   if (res.canceled || !res.filePaths.length) return [];
-  return readAttachmentFiles(res.filePaths);
+  return await readAttachmentFiles(res.filePaths);
 });
 
-ipcMain.handle('files:read', (_e, paths) => {
+ipcMain.handle('dialog:pickAttachFolder', async () => {
+  const win = BrowserWindow.getFocusedWindow() || mainWindow;
+  const res = await dialog.showOpenDialog(win, {
+    title: 'اختر مجلداً لإرفاق ملفاته (PDF أو Word أو صور أو نصوص)',
+    buttonLabel: 'إرفاق المجلد',
+    properties: ['openDirectory'],
+  });
+  if (res.canceled || !res.filePaths.length) return [];
+  return await readAttachmentFiles(res.filePaths);
+});
+
+ipcMain.handle('files:read', async (_e, paths) => {
   const list = Array.isArray(paths) ? paths.slice(0, 20) : [];
-  return readAttachmentFiles(list);
+  return await readAttachmentFiles(list);
 });
 
 ipcMain.handle('files:open', async (_e, relPath) => {

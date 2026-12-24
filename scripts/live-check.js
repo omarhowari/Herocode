@@ -103,7 +103,7 @@ app.whenReady().then(async () => {
   const made = makeHandwritingPng(png);
   console.log('\nhandwriting png generated:', made, made ? fs.statSync(png).size + ' bytes' : '');
   if (made) {
-    const [att] = readAttachments([png], outDir);
+    const [att] = await readAttachments([png], outDir);
     const visionRank = await rankModels(settings, {
       history: [{ role: 'user', content: 'حوّل هذه الفاتورة إلى Excel', attachments: [att] }],
     });

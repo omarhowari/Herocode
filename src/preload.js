@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('api', {
   getCatalog: (opts) => ipcRenderer.invoke('catalog:get', opts || {}),
   pickFolder: () => ipcRenderer.invoke('dialog:pickFolder'),
   pickFiles: () => ipcRenderer.invoke('dialog:pickFiles'),
+  pickAttachFolder: () => ipcRenderer.invoke('dialog:pickAttachFolder'),
   readFiles: (paths) => ipcRenderer.invoke('files:read', paths),
   openFile: (relPath) => ipcRenderer.invoke('files:open', relPath),
   revealFile: (relPath) => ipcRenderer.invoke('files:reveal', relPath),

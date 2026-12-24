@@ -93,6 +93,8 @@
 
   const CLIP_ICON =
     '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M16.5 11.5v4.5a5 5 0 0 1-10 0V6a3.2 3.2 0 0 1 6.4 0v8.9a1.6 1.6 0 0 1-3.2 0V7.2H8v7.7a3.3 3.3 0 0 0 6.6 0V6a4.9 4.9 0 0 0-9.8 0v10a6.7 6.7 0 0 0 13.4 0v-4.5h-1.7z"/></svg>';
+  const FOLDER_ICON =
+    '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>';
   const FILE_ICON_SM =
     '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M6 2h8l4 4v16H6z" opacity=".35"/><path fill="currentColor" d="M6 1h7l5 5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1zm7 1.9V7h4.1z"/></svg>';
   const UPDATE_ICON =
@@ -735,7 +737,7 @@
     const tip = a.kind === 'error' ? a.note : a.path;
     return `<span class="${cls}" title="${escapeHtml(tip || '')}">${FILE_ICON_SM}
       <span class="att-name">${label}</span>${size}
-      ${a.inWorkspace ? '<i class="att-in">داخل المشروع</i>' : ''}
+      ${a.pdf ? '<i class="att-in">PDF</i>' : a.inWorkspace ? '<i class="att-in">داخل المشروع</i>' : ''}
       <button class="att-x" type="button" data-att-del="${escapeHtml(a.path)}" title="إزالة">&times;</button>
     </span>`;
   }
@@ -786,6 +788,15 @@
     }
   }
 
+  async function pickAttachFolder() {
+    try {
+      const list = await api.pickAttachFolder();
+      addAttachments(list);
+    } catch (err) {
+      toast('تعذّر اختيار المجلد: ' + cleanErr(err), 'error');
+    }
+  }
+
   async function importDroppedFiles(paths) {
     try {
       const list = await api.readFiles(paths);
@@ -817,7 +828,8 @@
         images.push({ name: a.name, path: a.path, kind: 'image', mime: a.mime, sizeLabel: a.sizeLabel, dataUrl: a.dataUrl });
         blocks.push(`[صورة مرفقة: ${a.name}${a.path ? ` — المسار: ${a.path}` : ''}]`);
       } else if (a.kind === 'text') {
-        blocks.push(`--- ملف مرفق: ${a.path}${a.truncated ? ' (مقتطع)' : ''} ---\n${a.text}\n--- نهاية الملف ---`);
+        const mark = a.pdf ? 'ملف PDF مرفق (نص مستخرج آلياً — كل سطر صف والخلايا مفصولة بـ |)' : 'ملف مرفق';
+        blocks.push(`--- ${mark}: ${a.path}${a.truncated ? ' (مقتطع)' : ''} ---\n${a.text}\n--- نهاية الملف ---`);
       } else {
         blocks.push(`[تعذّر إرفاق ${a.name}: ${a.note || 'خطأ غير معروف'}]`);
       }
@@ -3561,6 +3573,10 @@
       });
     }
 
+    if (els.btnAttachFolder) {
+      els.btnAttachFolder.innerHTML = FOLDER_ICON;
+      els.btnAttachFolder.addEventListener('click', pickAttachFolder);
+    }
     if (els.btnAttach) {
       els.btnAttach.innerHTML = CLIP_ICON;
       els.btnAttach.addEventListener('click', pickAttachments);
@@ -3894,6 +3910,7 @@
     els.input = $('#input');
     els.btnComposerModel = $('#btn-composer-model');
     els.btnMic = $('#btn-mic');
+    els.btnAttachFolder = $('#btn-attach-folder');
     els.btnAttach = $('#btn-attach');
     els.attachBar = $('#attach-bar');
     els.composer = $('#composer');
