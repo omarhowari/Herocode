@@ -3,14 +3,21 @@ package com.herocod.app;
 import android.accounts.AccountManager;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.Base64;
 import android.view.Gravity;
@@ -30,9 +37,11 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -59,6 +68,13 @@ public class MainActivity extends Activity {
     private static final String TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
     private static final String RELAY_BASE = "https://ntfy.sh";
     private static final int REQ_CHOOSE_ACCOUNT = 4107;
+    private static final String KEY_UPDATE_DOWNLOAD_ID = "update_download_id";
+    private static final String KEY_UPDATE_DOWNLOAD_VERSION = "update_download_version";
+    private static final String KEY_UPDATE_APK_VERSION = "update_apk_version";
+    private static final String UPDATE_API = "https://api.github.com/repos/omarhowari/Herocode/releases/latest";
+    private static final String UPDATE_APK_FALLBACK =
+            "https://github.com/omarhowari/Herocode/releases/latest/download/HeroCode-Mobile.apk";
+    private static final long UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000L;
 
     private WebView web;
     private SharedPreferences prefs;
@@ -73,6 +89,23 @@ public class MainActivity extends Activity {
     private boolean dialogOpen = false;
     private boolean autoRecovering = false;
     private volatile boolean bridgeDiscovering = false;
+    private boolean updateChecking = false;
+    private long lastUpdateCheckAt = 0;
+    private long updateDownloadId = -1;
+    private String pendingUpdateVersion = "";
+    private String pendingUpdateUrl = "";
+    private String dismissedUpdateVersion = "";
+    private AlertDialog updateDialog;
+    private BroadcastReceiver downloadReceiver;
+    private boolean pendingInstallAfterPermission = false;
+    private final Runnable updateTick =
+            new Runnable() {
+                @Override
+                public void run() {
+                    checkForUpdate(false);
+                    if (web != null) web.postDelayed(this, UPDATE_CHECK_INTERVAL_MS);
+                }
+            };
 
     private ServerSocket loopback;
     private int loopbackPort = 0;
@@ -171,6 +204,378 @@ public class MainActivity extends Activity {
             enterApp();
         } else {
             showLogin("", false);
+        }
+
+        registerDownloadReceiver();
+        checkForUpdate(false);
+        if (web != null) web.postDelayed(updateTick, UPDATE_CHECK_INTERVAL_MS);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (pendingInstallAfterPermission) {
+            pendingInstallAfterPermission = false;
+            if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                installDownloadedUpdate();
+            }
+        }
+        resumeUpdateDownload();
+        checkForUpdate(false);
+        maybeShowPendingUpdate();
+    }
+
+    private String appVersion() {
+        try {
+            return String.valueOf(getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static int[] parseVersion(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.startsWith("v") || s.startsWith("V")) s = s.substring(1);
+        int dash = s.indexOf('-');
+        if (dash >= 0) s = s.substring(0, dash);
+        String[] parts = s.split("\\.");
+        int[] out = new int[Math.max(3, parts.length)];
+        for (int i = 0; i < parts.length; i++) {
+            try {
+                out[i] = Integer.parseInt(parts[i].replaceAll("[^0-9].*$", ""));
+            } catch (Exception e) {
+                out[i] = 0;
+            }
+        }
+        return out;
+    }
+
+    private static boolean isNewerVersion(String latest, String current) {
+        int[] a = parseVersion(latest);
+        int[] b = parseVersion(current);
+        int n = Math.max(a.length, b.length);
+        for (int i = 0; i < n; i++) {
+            int x = i < a.length ? a[i] : 0;
+            int y = i < b.length ? b[i] : 0;
+            if (x != y) return x > y;
+        }
+        return false;
+    }
+
+    private static boolean isValidUpdateUrl(String url) {
+        if (url == null) return false;
+        return url.startsWith("https://github.com/omarhowari/Herocode/releases/download/")
+                || url.startsWith("https://github.com/omarhowari/Herocode/releases/latest/download/");
+    }
+
+    private void checkForUpdate(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && now - lastUpdateCheckAt < UPDATE_CHECK_INTERVAL_MS) {
+            maybeShowPendingUpdate();
+            return;
+        }
+        if (updateChecking) return;
+        updateChecking = true;
+        lastUpdateCheckAt = now;
+        final String current = appVersion();
+        new Thread(
+                        () -> {
+                            String latest = "";
+                            String apkUrl = "";
+                            HttpURLConnection conn = null;
+                            try {
+                                conn = (HttpURLConnection) new URL(UPDATE_API).openConnection();
+                                conn.setConnectTimeout(7000);
+                                conn.setReadTimeout(8000);
+                                conn.setRequestMethod("GET");
+                                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                                conn.setRequestProperty("User-Agent", "HeroCodeApp/" + current);
+                                if (conn.getResponseCode() == 200) {
+                                    String text = readAll(conn.getInputStream());
+                                    JSONObject rel = new JSONObject(text == null ? "{}" : text);
+                                    String tag = rel.optString("tag_name", "");
+                                    latest =
+                                            tag.startsWith("v") || tag.startsWith("V")
+                                                    ? tag.substring(1)
+                                                    : tag;
+                                    JSONArray assets = rel.optJSONArray("assets");
+                                    if (assets != null) {
+                                        for (int pass = 0; pass < 2 && apkUrl.isEmpty(); pass++) {
+                                            for (int i = 0; i < assets.length(); i++) {
+                                                JSONObject a = assets.optJSONObject(i);
+                                                if (a == null) continue;
+                                                String name = a.optString("name", "");
+                                                String u = a.optString("browser_download_url", "");
+                                                if (!isValidUpdateUrl(u)) continue;
+                                                boolean match =
+                                                        pass == 0
+                                                                ? "HeroCode-Mobile.apk".equals(name)
+                                                                : name.startsWith("HeroCode-Mobile")
+                                                                        && name.endsWith(".apk");
+                                                if (match) {
+                                                    apkUrl = u;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                                /* فحص التحديث اختياري */
+                            } finally {
+                                if (conn != null) conn.disconnect();
+                            }
+                            updateChecking = false;
+                            if (!latest.isEmpty()
+                                    && !apkUrl.isEmpty()
+                                    && isNewerVersion(latest, current)) {
+                                pendingUpdateVersion = latest;
+                                pendingUpdateUrl = apkUrl;
+                                runOnUiThread(() -> maybeShowPendingUpdate());
+                            }
+                        },
+                        "hero-update-check")
+                .start();
+    }
+
+    private boolean updateApkReady(String version) {
+        if (version == null || !version.equals(prefs.getString(KEY_UPDATE_APK_VERSION, ""))) {
+            return false;
+        }
+        File f = UpdateProvider.apkFile(this);
+        return f.exists() && f.length() > 0;
+    }
+
+    private void maybeShowPendingUpdate() {
+        if (isFinishing() || isDestroyed()) return;
+        if (pendingUpdateVersion.isEmpty() || pendingUpdateUrl.isEmpty()) return;
+        if (pendingUpdateVersion.equals(dismissedUpdateVersion)) return;
+        if (updateDialog != null && updateDialog.isShowing()) return;
+        showUpdateDialog(pendingUpdateVersion, pendingUpdateUrl);
+    }
+
+    private void showUpdateDialog(final String version, final String apkUrl) {
+        if (isFinishing() || isDestroyed()) return;
+        if (updateDialog != null && updateDialog.isShowing()) return;
+        final boolean ready = updateApkReady(version);
+        AlertDialog.Builder b =
+                new AlertDialog.Builder(this)
+                        .setTitle(
+                                ready
+                                        ? "تحديث جاهز للتثبيت"
+                                        : "يوجد تحديث جديد لـ Hero Code")
+                        .setMessage(
+                                ready
+                                        ? "تم تنزيل التحديث v"
+                                                + version
+                                                + " وهو جاهز للتثبيت الآن."
+                                        : "يتوفر إصدار جديد v"
+                                                + version
+                                                + " (إصدارك الحالي v"
+                                                + appVersion()
+                                                + ").\nهل تريد تنزيل التحديث وتثبيته الآن؟")
+                        .setCancelable(true)
+                        .setNegativeButton(
+                                "لاحقاً",
+                                (d, w) -> {
+                                    dismissedUpdateVersion = version;
+                                });
+        if (ready) {
+            b.setPositiveButton("تثبيت الآن", (d, w) -> installDownloadedUpdate());
+        } else {
+            b.setPositiveButton("تنزيل التحديث", (d, w) -> startUpdateDownload(version, apkUrl));
+        }
+        updateDialog = b.show();
+    }
+
+    private void startUpdateDownload(final String version, final String apkUrl) {
+        try {
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm == null) throw new Exception("download manager unavailable");
+            File old = UpdateProvider.apkFile(this);
+            if (old.exists()) old.delete();
+            prefs.edit().remove(KEY_UPDATE_APK_VERSION).remove(KEY_UPDATE_DOWNLOAD_ID).apply();
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(apkUrl));
+            req.setTitle("Hero Code v" + version);
+            req.setDescription("جارٍ تنزيل تحديث Hero Code");
+            req.setMimeType("application/vnd.android.package-archive");
+            req.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setAllowedOverMetered(true);
+            req.setAllowedOverRoaming(true);
+            req.setDestinationInExternalFilesDir(
+                    this, Environment.DIRECTORY_DOWNLOADS, UpdateProvider.APK_NAME);
+            updateDownloadId = dm.enqueue(req);
+            prefs.edit()
+                    .putLong(KEY_UPDATE_DOWNLOAD_ID, updateDownloadId)
+                    .putString(KEY_UPDATE_DOWNLOAD_VERSION, version)
+                    .apply();
+            Toast.makeText(
+                            this,
+                            "بدأ تنزيل التحديث v" + version + " في الخلفية…",
+                            Toast.LENGTH_LONG)
+                    .show();
+        } catch (Exception e) {
+            openUpdateInBrowser(version, apkUrl);
+        }
+    }
+
+    private void openUpdateInBrowser(String version, String apkUrl) {
+        String target = apkUrl;
+        if (target == null || target.isEmpty()) target = UPDATE_APK_FALLBACK;
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(target));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "تعذّر فتح رابط التحديث", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void registerDownloadReceiver() {
+        downloadReceiver =
+                new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        if (intent == null
+                                || !DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) {
+                            return;
+                        }
+                        long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
+                        if (id > 0) onUpdateDownloadFinished(id);
+                    }
+                };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(downloadReceiver, filter);
+        }
+    }
+
+    private void resumeUpdateDownload() {
+        long id = prefs.getLong(KEY_UPDATE_DOWNLOAD_ID, -1L);
+        if (id <= 0) return;
+        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        int status = -1;
+        if (dm != null) {
+            Cursor c = dm.query(new DownloadManager.Query().setFilterById(id));
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) {
+                        status = c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS));
+                    }
+                } finally {
+                    c.close();
+                }
+            }
+        }
+        if (status == DownloadManager.STATUS_SUCCESSFUL || status == DownloadManager.STATUS_FAILED) {
+            onUpdateDownloadFinished(id);
+        }
+    }
+
+    private void onUpdateDownloadFinished(final long id) {
+        long stored = prefs.getLong(KEY_UPDATE_DOWNLOAD_ID, -1L);
+        if (stored <= 0 || id != stored) return;
+        final String version = prefs.getString(KEY_UPDATE_DOWNLOAD_VERSION, "");
+        final String url = pendingUpdateUrl;
+        prefs.edit().remove(KEY_UPDATE_DOWNLOAD_ID).apply();
+        updateDownloadId = -1;
+        int status = -1;
+        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        if (dm != null) {
+            Cursor c = dm.query(new DownloadManager.Query().setFilterById(id));
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) {
+                        status = c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS));
+                    }
+                } finally {
+                    c.close();
+                }
+            }
+        }
+        final int st = status;
+        runOnUiThread(
+                () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    File f = UpdateProvider.apkFile(MainActivity.this);
+                    if (st == DownloadManager.STATUS_SUCCESSFUL && f.exists() && f.length() > 0) {
+                        prefs.edit().putString(KEY_UPDATE_APK_VERSION, version).apply();
+                        updateDialog =
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle("تم تنزيل التحديث")
+                                        .setMessage(
+                                                "تم تنزيل Hero Code v"
+                                                        + version
+                                                        + " بنجاح. اضغط «تثبيت الآن» لإكمال التحديث.")
+                                        .setPositiveButton(
+                                                "تثبيت الآن", (d, w) -> installDownloadedUpdate())
+                                        .setNegativeButton("لاحقاً", null)
+                                        .show();
+                    } else if (st == DownloadManager.STATUS_FAILED) {
+                        updateDialog =
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle("تعذّر تنزيل التحديث")
+                                        .setMessage(
+                                                "لم يكتمل تنزيل التحديث. هل تريد فتح الرابط في المتصفح؟")
+                                        .setPositiveButton(
+                                                "فتح في المتصفح",
+                                                (d, w) -> openUpdateInBrowser(version, url))
+                                        .setNegativeButton("إلغاء", null)
+                                        .show();
+                    }
+                });
+    }
+
+    private void installDownloadedUpdate() {
+        File f = UpdateProvider.apkFile(this);
+        if (!f.exists() || f.length() <= 0) {
+            prefs.edit().remove(KEY_UPDATE_APK_VERSION).apply();
+            Toast.makeText(this, "ملف التحديث غير موجود — أعد المحاولة", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            updateDialog =
+                    new AlertDialog.Builder(this)
+                            .setTitle("السماح بتثبيت التحديث")
+                            .setMessage(
+                                    "سيُطلب منك السماح لتطبيق Hero Code بتثبيت التطبيقات. فعّل الخيار ثم ارجع واضغط «تثبيت الآن».")
+                            .setPositiveButton(
+                                    "فتح الإعدادات",
+                                    (d, w) -> {
+                                        pendingInstallAfterPermission = true;
+                                        try {
+                                            startActivity(
+                                                    new Intent(
+                                                            Settings
+                                                                    .ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                            Uri.parse(
+                                                                    "package:"
+                                                                            + getPackageName())));
+                                        } catch (Exception ignored) {
+                                            /* تجاهل */
+                                        }
+                                    })
+                            .setNegativeButton("إلغاء", null)
+                            .show();
+            return;
+        }
+        try {
+            Uri apkUri =
+                    new Uri.Builder()
+                            .scheme("content")
+                            .authority(UpdateProvider.AUTHORITY)
+                            .appendPath("update.apk")
+                            .build();
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            i.addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            openUpdateInBrowser("", pendingUpdateUrl);
         }
     }
 
@@ -1011,6 +1416,11 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getAppVersion() {
+            return appVersion();
+        }
+
+        @JavascriptInterface
         public boolean isGoogleConfigured() {
             return googleConfigured();
         }
@@ -1092,6 +1502,25 @@ public class MainActivity extends Activity {
             /* تجاهل */
         }
         loopback = null;
+        if (web != null) {
+            web.removeCallbacks(updateTick);
+        }
+        if (downloadReceiver != null) {
+            try {
+                unregisterReceiver(downloadReceiver);
+            } catch (Exception ignored) {
+                /* تجاهل */
+            }
+            downloadReceiver = null;
+        }
+        if (updateDialog != null) {
+            try {
+                updateDialog.dismiss();
+            } catch (Exception ignored) {
+                /* تجاهل */
+            }
+            updateDialog = null;
+        }
         if (web != null) {
             web.destroy();
             web = null;
