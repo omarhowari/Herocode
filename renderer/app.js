@@ -2795,7 +2795,8 @@
     const t = st.tunnel || {};
     const ts = tunnelStatusText(t);
     const url = t.url || '';
-    const fp = JSON.stringify([st.username, st.email, st.devices, st.serverRunning, ts.text, url]);
+    const relay = st.relay || {};
+    const fp = JSON.stringify([st.username, st.email, st.devices, st.serverRunning, ts.text, url, relay.status]);
     if (!force && fp === area.dataset.fp) return;
     area.dataset.fp = fp;
     const accountLabel = st.email || st.username || '';
@@ -2814,7 +2815,8 @@
             </div>`
           : `<div class="key-row"><button class="btn-mini" type="button" data-remote-restart>إعادة إنشاء الرابط</button></div>`
       }
-      <p class="step-hint">افتح تطبيق الهاتف: سجّل الدخول بحساب Google ${st.email ? `نفسه <span class="ltr">${escapeHtml(st.email)}</span> ` : ''}أو بنفس البريد وكلمة المرور، ثم الصق هذا الرابط عند أول اتصال. الرابط يتغيّر عند إعادة تشغيل الكمبيوتر — انسخه من هنا وضع الجديد في التطبيق. كل المحادثات مشتركة مع الكمبيوتر، والمهام تُنفَّذ هنا.</p>`;
+      <p class="step-hint">الربط تلقائي: سجّل الدخول في تطبيق الهاتف بحساب Google ${st.email ? `نفسه <span class="ltr">${escapeHtml(st.email)}</span> ` : ''}وسيجد هذا الكمبيوتر ويتصل به دون نسخ أي رابط. الرابط أعلاه خيار احتياطي فقط. كل المحادثات مشتركة مع الكمبيوتر، والمهام تُنفَّذ هنا.</p>
+      ${relay.status === 'error' ? `<p class="step-hint">تعذّر تجهيز الربط التلقائي مؤقتاً${relay.error ? ` (${escapeHtml(relay.error)})` : ''} — استخدم الرابط أعلاه مؤقتاً.</p>` : ''}`;
     const copyBtn = area.querySelector('[data-copy-remote]');
     if (copyBtn) {
       copyBtn.addEventListener('click', async () => {
@@ -2922,17 +2924,17 @@
       el.dataset.mode = 'setup';
       el.innerHTML = `<p class="step-hint">${
         accountEmail
-          ? `اربط الهاتف بحسابك <b class="ltr">${escapeHtml(accountEmail)}</b> — يظهر رابط الهاتف بعد التفعيل، ثم سجّل الدخول في تطبيق الهاتف بحساب Google نفسه (وكلمة المرور هنا خيار احتياطي). المهام تُنفَّذ على هذا الكمبيوتر وتظهر في نفس المحادثات.`
-          : 'أنشئ حساباً واحداً لتسجيل الدخول من هاتفك بحساب Google وطلب المهام من أي مكان — المهام تُنفَّذ على هذا الكمبيوتر وتظهر في نفس المحادثات.'
+          ? `جارٍ تجهيز الربط التلقائي مع هاتفك بحساب <b class="ltr">${escapeHtml(accountEmail)}</b>…`
+          : 'سجّل الدخول بحساب Google على الكمبيوتر ليتم ربط الهاتف تلقائياً بنفس الحساب.'
       }</p>
-        <div class="custom-form">
-          <input class="field-input" id="ruser" type="${accountEmail ? 'email' : 'text'}" placeholder="البريد الإلكتروني" value="${escapeHtml(accountEmail)}" ${accountEmail ? 'readonly' : ''} autocomplete="off" spellcheck="false" />
-          <input class="field-input" id="rpass" type="password" placeholder="كلمة المرور (6 أحرف على الأقل)" autocomplete="new-password" />
-          <button class="btn-primary wide" type="button" data-remote-setup>${accountEmail ? 'ربط الهاتف وتشغيله' : 'إنشاء الحساب وتشغيل الهاتف'}</button>
-        </div>`;
-      const btn = el.querySelector('[data-remote-setup]');
-      if (btn) {
-        btn.addEventListener('click', () => saveRemoteAccount((document.getElementById('ruser') || {}).value, (document.getElementById('rpass') || {}).value, btn));
+        <div class="key-row"><button class="btn-mini" type="button" data-remote-retry>إعادة المحاولة</button></div>`;
+      const retry = el.querySelector('[data-remote-retry]');
+      if (retry) {
+        retry.addEventListener('click', async () => {
+          retry.disabled = true;
+          await renderRemotePanel();
+          startRemotePolling();
+        });
       }
       return;
     }
@@ -2941,7 +2943,7 @@
       const linked = String(st.email || accountEmail || '');
       el.innerHTML = `<div id="remote-status-area"></div>
         <details class="remote-more" style="margin-top:8px">
-          <summary class="sr-tag" style="cursor:pointer">تغيير كلمة المرور / الخروج من كل الأجهزة</summary>
+          <summary class="sr-tag" style="cursor:pointer">خيارات متقدمة (كلمة المرور / الخروج من الأجهزة)</summary>
           <div class="custom-form" style="margin-top:8px">
             <input class="field-input" id="ruser2" type="${linked ? 'email' : 'text'}" placeholder="البريد الإلكتروني أو اسم المستخدم" value="${escapeHtml(linked || st.username || '')}" ${linked ? 'readonly' : ''} autocomplete="off" spellcheck="false" />
             <input class="field-input" id="rpass2" type="password" placeholder="كلمة مرور جديدة (6 أحرف على الأقل)" autocomplete="new-password" />

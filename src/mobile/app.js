@@ -140,6 +140,36 @@
     return map[name] || name || 'أداة';
   }
 
+  let rediscoverBusy = false;
+  let rediscoverAt = 0;
+
+  function tryRediscover() {
+    const b = heroBridge();
+    if (!b || typeof b.discoverServer !== 'function') return;
+    const now = Date.now();
+    if (rediscoverBusy || now - rediscoverAt < 25000) return;
+    rediscoverBusy = true;
+    rediscoverAt = now;
+    let done = false;
+    const finish = (url) => {
+      if (done) return;
+      done = true;
+      rediscoverBusy = false;
+      window.__heroDiscoverCb = null;
+      const clean = String(url || '').replace(/\/+$/, '');
+      if (clean && clean !== location.origin) {
+        location.href = clean + '/m';
+      }
+    };
+    window.__heroDiscoverCb = finish;
+    setTimeout(() => finish(''), 9000);
+    try {
+      b.discoverServer();
+    } catch (e) {
+      finish('');
+    }
+  }
+
   function toast(msg) {
     const old = document.querySelector('.toast');
     if (old) old.remove();
@@ -164,6 +194,7 @@
         cache: 'no-store',
       });
     } catch (e) {
+      tryRediscover();
       throw new Error('تعذّر الاتصال بالكمبيوتر — تأكد أن Hero Code مفتوح على الكمبيوتر والإنترنت متاح');
     }
     let data = null;
@@ -222,6 +253,7 @@
       });
       data = await res.json().catch(() => null);
     } catch (e) {
+      tryRediscover();
       return 'تعذّر الاتصال بالكمبيوتر — تأكد أن Hero Code مفتوح على الكمبيوتر والإنترنت متاح';
     }
     if (!res.ok || !data || !data.token) return (data && data.error) || 'تعذّر الدخول بحساب Google';

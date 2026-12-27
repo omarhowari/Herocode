@@ -42,6 +42,17 @@ const activeRuns = new Map(); // sessionId -> AbortController
 const pendingApprovals = new Map(); // approvalId -> { resolve, sessionId, sender, scope, workspace, label }
 const sessionGrants = new Map(); // sessionId -> Set(ruleKey) للسماح طوال الجلسة
 
+function syncRemoteAccount() {
+  if (!remote) return;
+  try {
+    const st = auth.getState();
+    const email = (st.session && st.session.email) || '';
+    if (email) remote.ensureEmailAccount(email);
+  } catch {
+    /* خادم الهاتف اختياري */
+  }
+}
+
 function sendEvent(sender, ev) {
   try {
     if (sender && !sender.isDestroyed()) sender.send('chat:event', ev);
@@ -203,7 +214,11 @@ ipcMain.handle('app:info', () => ({
 }));
 
 ipcMain.handle('auth:state', () => auth.getState());
-ipcMain.handle('auth:login', () => auth.login());
+ipcMain.handle('auth:login', async () => {
+  const res = await auth.login();
+  syncRemoteAccount();
+  return res;
+});
 ipcMain.handle('auth:logout', () => auth.logout());
 ipcMain.handle('auth:users', () => auth.listUsers());
 
@@ -582,7 +597,11 @@ ipcMain.handle('chat:start', async (event, payload) => {
   return result;
 });
 
-ipcMain.handle('remote:status', () => (remote ? remote.status() : { configured: false, serverRunning: false }));
+ipcMain.handle('remote:status', () => {
+  if (!remote) return { configured: false, serverRunning: false };
+  syncRemoteAccount();
+  return remote.status();
+});
 
 ipcMain.handle('remote:setup', (_e, payload) => {
   if (!remote) throw new Error('خادم الهاتف غير جاهز');
@@ -650,7 +669,9 @@ if (!gotLock) {
         }
       },
     });
-    remote.start().catch(() => {});
+    remote.start()
+      .then(() => syncRemoteAccount())
+      .catch(() => {});
     ensureGateway(store.getSettings()).catch(() => {});
     setTimeout(() => {
       runUpdateCheck().catch(() => {});

@@ -1,5 +1,6 @@
 package com.herocod.app;
 
+import android.accounts.AccountManager;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -44,6 +45,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final String PREFS = "hero";
@@ -55,6 +57,8 @@ public class MainActivity extends Activity {
     private static final int BG = Color.parseColor("#071412");
     private static final String AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
     private static final String TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+    private static final String RELAY_BASE = "https://ntfy.sh";
+    private static final int REQ_CHOOSE_ACCOUNT = 4107;
 
     private WebView web;
     private SharedPreferences prefs;
@@ -67,6 +71,8 @@ public class MainActivity extends Activity {
     private boolean loginFromWeb = false;
     private boolean errorShown = false;
     private boolean dialogOpen = false;
+    private boolean autoRecovering = false;
+    private volatile boolean bridgeDiscovering = false;
 
     private ServerSocket loopback;
     private int loopbackPort = 0;
@@ -87,6 +93,16 @@ public class MainActivity extends Activity {
         String token = prefs.getString(KEY_ID_TOKEN, "");
         String sess = prefs.getString(KEY_SESSION_TOKEN, "");
         return (token != null && !token.isEmpty()) || (sess != null && !sess.isEmpty());
+    }
+
+    private String storedEmail() {
+        String email = prefs.getString(KEY_EMAIL, "");
+        email = email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
+        if (email.isEmpty()) {
+            String user = prefs.getString(KEY_SESSION_USER, "");
+            if (user != null && user.contains("@")) email = user.trim().toLowerCase(Locale.ROOT);
+        }
+        return email;
     }
 
     @Override
@@ -135,11 +151,17 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                        if (request.isForMainFrame() && !errorShown && !dialogOpen) {
-                            errorShown = true;
-                            Toast.makeText(MainActivity.this, "تعذّر الاتصال بالكمبيوتر", Toast.LENGTH_LONG).show();
-                            showServerDialog(prefs.getString(KEY_URL, ""), true);
+                        if (!request.isForMainFrame() || errorShown || dialogOpen || autoRecovering) {
+                            return;
                         }
+                        errorShown = true;
+                        String email = storedEmail();
+                        if (googleConfigured() && !email.isEmpty()) {
+                            autoDiscoverAndLoad(email, true);
+                            return;
+                        }
+                        Toast.makeText(MainActivity.this, "تعذّر الاتصال بالكمبيوتر", Toast.LENGTH_LONG).show();
+                        showServerDialog(prefs.getString(KEY_URL, ""), true);
                     }
                 });
 
@@ -147,8 +169,6 @@ public class MainActivity extends Activity {
             enterApp();
         } else if (hasGoogleSession()) {
             enterApp();
-        } else if (prefs.getString(KEY_URL, "").isEmpty()) {
-            showServerDialog("", false);
         } else {
             showLogin("", false);
         }
@@ -190,7 +210,7 @@ public class MainActivity extends Activity {
         v.addView(heading, lp);
 
         TextView note = new TextView(this);
-        note.setText("استخدم نفس حساب Google المسجّل به على الكمبيوتر.\nأول مرة؟ يتم إنشاء الحساب وربطه تلقائياً.");
+        note.setText("استخدم نفس حساب Google المسجّل به على الكمبيوتر.\nسيتم إيجاد الكمبيوتر وربطه تلقائياً بدون نسخ أي رابط.");
         note.setTextColor(Color.parseColor("#a2b7ae"));
         note.setTextSize(14);
         note.setGravity(Gravity.CENTER);
@@ -213,7 +233,7 @@ public class MainActivity extends Activity {
         lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = (int) dp(26);
         v.addView(loginBtn, lp);
-        loginBtn.setOnClickListener(view -> startGoogleLogin());
+        loginBtn.setOnClickListener(view -> chooseGoogleAccount());
 
         loginProgress = new ProgressBar(this);
         lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -230,6 +250,17 @@ public class MainActivity extends Activity {
         lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = (int) dp(14);
         v.addView(loginError, lp);
+
+        TextView manualEmail = new TextView(this);
+        manualEmail.setText("إدخال البريد الإلكتروني يدوياً");
+        manualEmail.setTextColor(Color.parseColor("#35b06a"));
+        manualEmail.setTextSize(14);
+        manualEmail.setGravity(Gravity.CENTER);
+        manualEmail.setPadding((int) dp(12), (int) dp(12), (int) dp(12), (int) dp(12));
+        manualEmail.setOnClickListener(view -> askEmailFallback());
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(4);
+        v.addView(manualEmail, lp);
 
         loginCancel = new TextView(this);
         loginCancel.setText("رجوع");
@@ -252,6 +283,7 @@ public class MainActivity extends Activity {
         loginView.setVisibility(View.VISIBLE);
         loginProgress.setVisibility(View.GONE);
         loginBtn.setEnabled(true);
+        loginBtn.setText("تسجيل الدخول بحساب Google");
         if (msg != null && !msg.isEmpty()) {
             loginError.setText(msg);
             loginError.setVisibility(View.VISIBLE);
@@ -259,6 +291,13 @@ public class MainActivity extends Activity {
             loginError.setVisibility(View.GONE);
         }
         loginCancel.setVisibility(fromWeb ? View.VISIBLE : View.GONE);
+    }
+
+    private void setLoginBusy(String btnText) {
+        loginError.setVisibility(View.GONE);
+        loginBtn.setEnabled(false);
+        loginBtn.setText(btnText);
+        loginProgress.setVisibility(View.VISIBLE);
     }
 
     private void hideLoginToWeb() {
@@ -272,8 +311,14 @@ public class MainActivity extends Activity {
         web.setVisibility(View.VISIBLE);
         loginFromWeb = false;
         errorShown = false;
+        autoRecovering = false;
         String saved = prefs.getString(KEY_URL, "");
         if (saved == null || saved.isEmpty()) {
+            String email = storedEmail();
+            if (googleConfigured() && !email.isEmpty()) {
+                autoDiscoverAndLoad(email, false);
+                return;
+            }
             showServerDialog("", false);
         } else {
             loadServer(saved);
@@ -283,6 +328,7 @@ public class MainActivity extends Activity {
     private void finishLoginSuccess() {
         loginProgress.setVisibility(View.GONE);
         loginBtn.setEnabled(true);
+        loginBtn.setText("تسجيل الدخول بحساب Google");
         loginError.setVisibility(View.GONE);
         enterApp();
     }
@@ -290,6 +336,7 @@ public class MainActivity extends Activity {
     private void finishLoginError(String msg) {
         loginProgress.setVisibility(View.GONE);
         loginBtn.setEnabled(true);
+        loginBtn.setText("تسجيل الدخول بحساب Google");
         loginError.setText(msg == null ? "" : msg);
         loginError.setVisibility(View.VISIBLE);
     }
@@ -304,7 +351,102 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
-    private void startGoogleLogin() {
+    private void chooseGoogleAccount() {
+        if (!googleConfigured()) {
+            finishLoginError("تسجيل الدخول بحساب Google غير مفعّل في هذا الإصدار");
+            return;
+        }
+        loginError.setVisibility(View.GONE);
+        try {
+            Intent intent =
+                    AccountManager.newChooseAccountIntent(
+                            null, null, new String[] { "com.google" }, null, null, null, null);
+            startActivityForResult(intent, REQ_CHOOSE_ACCOUNT);
+        } catch (Exception e) {
+            askEmailFallback();
+        }
+    }
+
+    private void askEmailFallback() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        input.setHint("example@gmail.com");
+        String saved = prefs.getString(KEY_EMAIL, "");
+        if (saved != null && !saved.isEmpty()) input.setText(saved);
+        input.setSingleLine(true);
+        int pad = (int) dp(20);
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle("بريد حساب Google")
+                .setMessage("اكتب بريد حساب Google نفسه المسجّل على الكمبيوتر:")
+                .setView(box)
+                .setPositiveButton(
+                        "متابعة",
+                        (d, w) -> {
+                            String email = input.getText().toString().trim().toLowerCase(Locale.ROOT);
+                            if (email.isEmpty() || !email.contains("@") || email.length() > 254) {
+                                finishLoginError("أدخل بريد Google بشكل صحيح");
+                                return;
+                            }
+                            prefs.edit().putString(KEY_EMAIL, email).apply();
+                            startGoogleLoginForEmail(email);
+                        })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_CHOOSE_ACCOUNT) return;
+        if (resultCode != RESULT_OK || data == null) return;
+        String email = data.getStringExtra(AccountManager.KEY_ACCOUNT_NAME);
+        email = email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
+        if (email.isEmpty()) {
+            askEmailFallback();
+            return;
+        }
+        prefs.edit().putString(KEY_EMAIL, email).apply();
+        startGoogleLoginForEmail(email);
+    }
+
+    private void startGoogleLoginForEmail(final String email) {
+        if (!googleConfigured()) {
+            finishLoginError("تسجيل الدخول بحساب Google غير مفعّل في هذا الإصدار");
+            return;
+        }
+        setLoginBusy("جارٍ إيجاد الكمبيوتر…");
+        new Thread(
+                        () -> {
+                            String found = discoverDesktopUrl(email, 25000);
+                            if (found.isEmpty()) {
+                                String saved = prefs.getString(KEY_URL, "");
+                                if (saved != null && !saved.isEmpty() && pingDesktop(saved)) {
+                                    found = normalizeUrl(saved);
+                                }
+                            }
+                            final String url = found;
+                            runOnUiThread(
+                                    () -> {
+                                        if (isFinishing() || isDestroyed()) return;
+                                        if (url == null || url.isEmpty()) {
+                                            finishLoginError(
+                                                    "ما لقينا كمبيوتر Hero Code مربوطاً بحساب "
+                                                            + email
+                                                            + "\nتأكد أنك مسجّل الدخول بنفس حساب Google على الكمبيوتر وأن التطبيق مفتوح ومتصل بالإنترنت.");
+                                            return;
+                                        }
+                                        prefs.edit().putString(KEY_URL, url).apply();
+                                        launchGoogleAuth(email);
+                                    });
+                        },
+                        "hero-discover-login")
+                .start();
+    }
+
+    private void launchGoogleAuth(String email) {
         if (!googleConfigured()) {
             finishLoginError("تسجيل الدخول بحساب Google غير مفعّل في هذا الإصدار");
             return;
@@ -314,7 +456,8 @@ public class MainActivity extends Activity {
             byte[] random = new byte[32];
             new SecureRandom().nextBytes(random);
             String verifier = base64Url(random);
-            String challenge = base64Url(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
+            String challenge =
+                    base64Url(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
             byte[] stateBytes = new byte[16];
             new SecureRandom().nextBytes(stateBytes);
             String state = hex(stateBytes);
@@ -333,8 +476,10 @@ public class MainActivity extends Activity {
             b.appendQueryParameter("code_challenge_method", "S256");
             b.appendQueryParameter("state", state);
             b.appendQueryParameter("prompt", "select_account");
+            if (email != null && !email.isEmpty()) b.appendQueryParameter("login_hint", email);
             loginError.setVisibility(View.GONE);
             loginBtn.setEnabled(false);
+            loginBtn.setText("جارٍ تسجيل الدخول…");
             loginProgress.setVisibility(View.VISIBLE);
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(b.build().toString()));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -431,6 +576,9 @@ public class MainActivity extends Activity {
                         sessionUser = acc.optString("displayName", acc.optString("username", ""));
                     } catch (Exception ex) {
                         desktopErr = ex.getMessage();
+                        if (ex instanceof DesktopAuthException) {
+                            throw ex;
+                        }
                     }
                 }
                 if (usedIdToken.isEmpty() && sessionToken.isEmpty()) {
@@ -443,6 +591,8 @@ public class MainActivity extends Activity {
                         throw directEx;
                     }
                 }
+                if (usedEmail == null || usedEmail.isEmpty()) usedEmail = storedEmail();
+                usedEmail = usedEmail.trim().toLowerCase(Locale.ROOT);
                 SharedPreferences.Editor ed = prefs.edit().putString(KEY_ID_TOKEN, usedIdToken).putString(KEY_EMAIL, usedEmail);
                 if (!sessionToken.isEmpty()) {
                     ed.putString(KEY_SESSION_TOKEN, sessionToken).putString(KEY_SESSION_USER, sessionUser);
@@ -476,6 +626,12 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
+    private static class DesktopAuthException extends Exception {
+        DesktopAuthException(String message) {
+            super(message);
+        }
+    }
+
     private JSONObject exchangeViaDesktop(String base, String code, String redirect, String verifier) throws Exception {
         String url = normalizeUrl(base) + "/api/google/code";
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
@@ -499,7 +655,9 @@ public class MainActivity extends Activity {
         String token = j.optString("token", "");
         if (status >= 400 || token.isEmpty()) {
             String err = j.optString("error", "");
-            throw new Exception(err.isEmpty() ? "تعذّر إكمال تسجيل الدخول عبر الكمبيوتر" : err);
+            String msg = err.isEmpty() ? "تعذّر إكمال تسجيل الدخول عبر الكمبيوتر" : err;
+            if (status >= 400 && status < 500) throw new DesktopAuthException(msg);
+            throw new Exception(msg);
         }
         return j;
     }
@@ -585,6 +743,173 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String topicForEmail(String email) {
+        String e = email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
+        if (e.isEmpty()) return "";
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(("herocode-link-v1|" + e).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            return "herocode-" + sb.substring(0, 40);
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    private static String readAllLines(InputStream is) throws Exception {
+        if (is == null) return "";
+        BufferedReader r = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = r.readLine()) != null) sb.append(line).append('\n');
+        r.close();
+        return sb.toString();
+    }
+
+    private String fetchLatestRelayUrl(String topic) {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(RELAY_BASE + "/" + topic + "/json?poll=1&since=all");
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(9000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "HeroCodeApp/1.0");
+            int status = conn.getResponseCode();
+            InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String text = readAllLines(is);
+            if (status != 200) return "";
+            String best = "";
+            long bestTs = -1;
+            for (String line : text.split("\\r?\\n")) {
+                if (line.trim().isEmpty()) continue;
+                JSONObject ev;
+                try {
+                    ev = new JSONObject(line);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String event = ev.optString("event", "message");
+                if (!event.isEmpty() && !"message".equals(event)) continue;
+                String msg = ev.optString("message", "");
+                if (msg.isEmpty()) continue;
+                JSONObject body;
+                try {
+                    body = new JSONObject(msg);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                if (!"hero-code".equals(body.optString("app", ""))) continue;
+                String url = normalizeUrl(body.optString("url", ""));
+                if (!url.matches("https://[a-z0-9-]+\\.trycloudflare\\.com")) continue;
+                long ts = body.optLong("ts", ev.optLong("time", 0) * 1000L);
+                if (ts >= bestTs) {
+                    bestTs = ts;
+                    best = url;
+                }
+            }
+            return best;
+        } catch (Exception e) {
+            return "";
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private boolean pingDesktop(String base) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(normalizeUrl(base) + "/api/ping").openConnection();
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "HeroCodeApp/1.0");
+            int status = conn.getResponseCode();
+            if (status != 200) return false;
+            String text = readAll(conn.getInputStream());
+            if (text == null || text.isEmpty()) return false;
+            JSONObject j = new JSONObject(text);
+            return "hero-code".equals(j.optString("app", "")) && j.optBoolean("ok", false);
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private String discoverDesktopUrl(String email, long timeoutMs) {
+        String topic = topicForEmail(email);
+        if (topic.isEmpty()) return "";
+        long deadline = System.currentTimeMillis() + Math.max(3000, timeoutMs);
+        while (true) {
+            String url = fetchLatestRelayUrl(topic);
+            if (!url.isEmpty() && pingDesktop(url)) return url;
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 400) break;
+            try {
+                Thread.sleep(Math.min(2500, left));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return "";
+    }
+
+    private void autoDiscoverAndLoad(final String email, final boolean fromError) {
+        if (autoRecovering) return;
+        autoRecovering = true;
+        loginFromWeb = false;
+        web.setVisibility(View.GONE);
+        loginView.setVisibility(View.VISIBLE);
+        loginCancel.setVisibility(View.GONE);
+        setLoginBusy("جارٍ الاتصال بالكمبيوتر…");
+        new Thread(
+                        () -> {
+                            final String found = discoverDesktopUrl(email, fromError ? 18000 : 22000);
+                            runOnUiThread(
+                                    () -> {
+                                        autoRecovering = false;
+                                        if (isFinishing() || isDestroyed()) return;
+                                        if (found != null && !found.isEmpty()) {
+                                            prefs.edit().putString(KEY_URL, found).apply();
+                                            loginProgress.setVisibility(View.GONE);
+                                            loginBtn.setEnabled(true);
+                                            loginBtn.setText("تسجيل الدخول بحساب Google");
+                                            loginView.setVisibility(View.GONE);
+                                            web.setVisibility(View.VISIBLE);
+                                            errorShown = false;
+                                            loadServer(found);
+                                        } else if (fromError) {
+                                            loginProgress.setVisibility(View.GONE);
+                                            loginBtn.setEnabled(true);
+                                            loginBtn.setText("تسجيل الدخول بحساب Google");
+                                            loginError.setVisibility(View.GONE);
+                                            showServerDialog(prefs.getString(KEY_URL, ""), true);
+                                        } else {
+                                            finishLoginError(
+                                                    "تعذّر الاتصال بالكمبيوتر — تأكد أن Hero Code مفتوح على الكمبيوتر ومتصل بالإنترنت.");
+                                        }
+                                    });
+                        },
+                        "hero-discover-recover")
+                .start();
+    }
+
+    private void evalDiscoverCallback(String url) {
+        if (web == null || isFinishing()) return;
+        try {
+            web.evaluateJavascript(
+                    "(function(){try{if(window.__heroDiscoverCb)window.__heroDiscoverCb("
+                            + JSONObject.quote(url == null ? "" : url)
+                            + ");}catch(e){}})()",
+                    null);
+        } catch (Exception ignored) {
+            /* تجاهل */
+        }
+    }
+
     private void loadServer(String base) {
         errorShown = false;
         web.loadUrl(base + "/m");
@@ -623,7 +948,7 @@ public class MainActivity extends Activity {
         box.addView(input);
         new AlertDialog.Builder(this)
                 .setTitle(isError ? "تعذّر الاتصال — رابط الكمبيوتر" : "ربط الكمبيوتر")
-                .setMessage("انسخ الرابط من Hero Code على الكمبيوتر:\nالإعدادات ← الهاتف (التحكم عن بُعد)\nثم أكمل الدخول بحساب Google.")
+                .setMessage("يعمل الربط تلقائياً عند تسجيل الدخول بنفس حساب Google على الجهازين.\nإذا لم يتصل تلقائياً تأكد أن Hero Code مفتوح على الكمبيوتر، أو الصق الرابط من:\nالإعدادات ← الهاتف (التحكم عن بُعد)")
                 .setView(box)
                 .setCancelable(false)
                 .setPositiveButton(
@@ -652,6 +977,32 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void changeServer() {
             runOnUiThread(() -> showServerDialog(prefs.getString(KEY_URL, ""), false));
+        }
+
+        @JavascriptInterface
+        public void discoverServer() {
+            if (bridgeDiscovering) {
+                runOnUiThread(() -> evalDiscoverCallback(""));
+                return;
+            }
+            final String email = storedEmail();
+            if (email.isEmpty()) {
+                runOnUiThread(() -> evalDiscoverCallback(""));
+                return;
+            }
+            bridgeDiscovering = true;
+            new Thread(
+                            () -> {
+                                String found = discoverDesktopUrl(email, 9000);
+                                bridgeDiscovering = false;
+                                if (found != null && !found.isEmpty()) {
+                                    prefs.edit().putString(KEY_URL, found).apply();
+                                }
+                                final String out = found == null ? "" : found;
+                                runOnUiThread(() -> evalDiscoverCallback(out));
+                            },
+                            "hero-bridge-discover")
+                    .start();
         }
 
         @JavascriptInterface

@@ -14,6 +14,10 @@ const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MOBILE_DIR = path.join(__dirname, '..', 'mobile');
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const RELAY_BASE = 'https://ntfy.sh';
+const RELAY_PREFIX = 'herocode-';
+const RELAY_REPUBLISH_MS = 3 * 60 * 60 * 1000;
+const RELAY_RETRY_MS = 10 * 60 * 1000;
 
 function normalizeEmail(email) {
   const e = String(email || '').trim().toLowerCase();
@@ -88,6 +92,13 @@ async function exchangeGoogleCodeForTokens({ code, redirectUri, codeVerifier }) 
 
 function sha256(s) {
   return crypto.createHash('sha256').update(String(s)).digest('hex');
+}
+
+// قناة اكتشاف عامة مشتقة من البريد: الهاتف يعرف بريده فيستنتج نفس القناة ويجد رابط الكمبيوتر
+function relayTopicForEmail(email) {
+  const e = normalizeEmail(email);
+  if (!e) return '';
+  return RELAY_PREFIX + sha256('herocode-link-v1|' + e).slice(0, 40);
 }
 
 function scryptHash(password, saltHex) {
@@ -166,6 +177,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
   let server = null;
   let serverError = '';
   const tunnel = { proc: null, url: '', status: 'off', error: '', stopping: false, timer: null };
+  const relay = { lastUrl: '', lastEmail: '', lastPublishAt: 0, status: 'off', error: '', timer: null, inflight: false };
 
   /* ----------------------------- الحساب ----------------------------- */
 
@@ -209,6 +221,44 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     failLock.count = 0;
     failLock.until = 0;
     if (!tunnel.proc) startTunnel();
+    return status();
+  }
+
+  // إنشاء حساب الهاتف تلقائياً بمجرد تسجيل الدخول على الكمبيوتر بحساب Google
+  function ensureEmailAccount(email) {
+    const em = normalizeEmail(email);
+    if (!em) return status();
+    let acc = readAccount();
+    if (!acc) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      acc = {
+        username: em,
+        email: em,
+        salt,
+        hash: scryptHash(crypto.randomBytes(32).toString('hex'), salt),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        tokens: [],
+      };
+      writeAccount(acc);
+      failLock.count = 0;
+      failLock.until = 0;
+    } else {
+      const prevEmail = normalizeEmail(acc.email);
+      if (prevEmail !== em) {
+        acc.email = em;
+        if (prevEmail && prevEmail !== em) acc.tokens = [];
+        acc.updatedAt = Date.now();
+        writeAccount(acc);
+        if (relay.lastEmail !== em) {
+          relay.lastEmail = '';
+          relay.lastUrl = '';
+          relay.lastPublishAt = 0;
+        }
+      }
+    }
+    if (server && server.listening && !tunnel.proc && !tunnel.timer) startTunnel();
+    if (tunnel.status === 'online') Promise.resolve(triggerRelayPublish()).catch(() => {});
     return status();
   }
 
@@ -462,12 +512,85 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
 
   /* ------------------------------- النفق ------------------------------- */
 
+  function resetRelay() {
+    clearTimeout(relay.timer);
+    relay.timer = null;
+    relay.lastUrl = '';
+    relay.lastEmail = '';
+    relay.lastPublishAt = 0;
+    relay.status = 'off';
+    relay.error = '';
+  }
+
+  function scheduleRelayRefresh(delay) {
+    clearTimeout(relay.timer);
+    relay.timer = setTimeout(() => {
+      relay.timer = null;
+      Promise.resolve(triggerRelayPublish()).catch(() => {});
+    }, delay);
+    if (relay.timer.unref) relay.timer.unref();
+  }
+
+  async function publishRelay() {
+    if (process.env.HERO_NO_RELAY === '1') return;
+    if (!tunnel.url || tunnel.status !== 'online') return;
+    const email = typeof getEmail === 'function' ? normalizeEmail(getEmail()) : '';
+    const acc = readAccount();
+    const targetEmail = email || normalizeEmail(acc && acc.email);
+    const topic = relayTopicForEmail(targetEmail);
+    if (!topic) return;
+    const now = Date.now();
+    if (relay.lastUrl === tunnel.url && relay.lastEmail === targetEmail && now - relay.lastPublishAt < RELAY_REPUBLISH_MS - 60000) return;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 9000);
+    relay.inflight = true;
+    try {
+      const res = await fetch(RELAY_BASE + '/' + topic, {
+        method: 'POST',
+        signal: ac.signal,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': 'HeroCode/' + (version || '0') },
+        body: JSON.stringify({ app: 'hero-code', url: tunnel.url, ts: now, version: version || '' }),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      relay.lastUrl = tunnel.url;
+      relay.lastEmail = targetEmail;
+      relay.lastPublishAt = Date.now();
+      relay.status = 'published';
+      relay.error = '';
+    } catch (err) {
+      relay.status = 'error';
+      relay.error = String((err && err.message) || err);
+    } finally {
+      clearTimeout(timer);
+      relay.inflight = false;
+    }
+  }
+
+  async function triggerRelayPublish() {
+    if (tunnel.status !== 'online' || relay.inflight) return;
+    const email = typeof getEmail === 'function' ? normalizeEmail(getEmail()) : '';
+    const acc = readAccount();
+    const targetEmail = email || normalizeEmail(acc && acc.email);
+    if (!targetEmail) return;
+    const now = Date.now();
+    if (relay.lastUrl === tunnel.url && relay.lastEmail === targetEmail && now - relay.lastPublishAt < RELAY_REPUBLISH_MS - 60000) {
+      if (!relay.timer) scheduleRelayRefresh(Math.max(60000, RELAY_REPUBLISH_MS - (now - relay.lastPublishAt)));
+      return;
+    }
+    clearTimeout(relay.timer);
+    relay.timer = null;
+    await publishRelay();
+    if (tunnel.status === 'online') {
+      scheduleRelayRefresh(relay.status === 'published' ? RELAY_REPUBLISH_MS : RELAY_RETRY_MS);
+    }
+  }
+
   function writeInfo() {
     try {
       fs.mkdirSync(dataDir, { recursive: true });
       fs.writeFileSync(
         infoFile,
-        JSON.stringify({ url: tunnel.url, status: tunnel.status, error: tunnel.error, updatedAt: Date.now() }, null, 2),
+        JSON.stringify({ url: tunnel.url, status: tunnel.status, error: tunnel.error, relay: { status: relay.status, error: relay.error, lastPublishedAt: relay.lastPublishAt }, updatedAt: Date.now() }, null, 2),
         'utf8'
       );
     } catch {
@@ -494,9 +617,11 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     if (!exe) {
       tunnel.status = 'missing-binary';
       tunnel.error = 'ملف cloudflared.exe غير موجود — ثبّت نسخة أحدث من Hero Code';
+      resetRelay();
       writeInfo();
       return;
     }
+    resetRelay();
     tunnel.status = 'starting';
     tunnel.url = '';
     tunnel.error = '';
@@ -510,6 +635,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     } catch (err) {
       tunnel.status = 'error';
       tunnel.error = String((err && err.message) || err);
+      resetRelay();
       writeInfo();
       scheduleTunnelRestart();
       return;
@@ -524,6 +650,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
         tunnel.status = 'online';
         tunnel.error = '';
         writeInfo();
+        Promise.resolve(triggerRelayPublish()).catch(() => {});
       }
     };
     proc.stdout.on('data', onData);
@@ -536,6 +663,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
       if (tunnel.stopping) return;
       tunnel.status = 'restarting';
       tunnel.url = '';
+      resetRelay();
       writeInfo();
       scheduleTunnelRestart();
     });
@@ -556,6 +684,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     tunnel.stopping = false;
     tunnel.status = 'off';
     tunnel.url = '';
+    resetRelay();
   }
 
   function restartTunnel() {
@@ -915,7 +1044,9 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
       server.listen(port, '127.0.0.1', () => {
         actualPort = server.address().port;
         serverError = '';
-        if (readAccount()) startTunnel();
+        const startEmail = typeof getEmail === 'function' ? normalizeEmail(getEmail()) : '';
+        if (startEmail) ensureEmailAccount(startEmail);
+        else if (readAccount()) startTunnel();
         resolve(true);
       });
     });
@@ -952,6 +1083,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
       serverRunning: Boolean(server && server.listening),
       serverError,
       tunnel: { status: tunnel.status, url: tunnel.url, error: tunnel.error },
+      relay: { status: relay.status, error: relay.error, lastPublishedAt: relay.lastPublishAt },
       cloudflaredFound: Boolean(findCloudflared()),
       version,
     };
@@ -962,6 +1094,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     stop,
     status,
     setupAccount,
+    ensureEmailAccount,
     logoutAll,
     restartTunnel,
     broadcast,
@@ -970,4 +1103,4 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
   };
 }
 
-module.exports = { createRemote, PORT, findCloudflared };
+module.exports = { createRemote, PORT, findCloudflared, relayTopicForEmail };
