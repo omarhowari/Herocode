@@ -26,6 +26,7 @@ import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -54,7 +55,9 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 public class MainActivity extends Activity {
     private static final String PREFS = "hero";
@@ -89,6 +92,10 @@ public class MainActivity extends Activity {
     private boolean dialogOpen = false;
     private boolean autoRecovering = false;
     private volatile boolean bridgeDiscovering = false;
+    private ServerSocket localProxy;
+    private int localProxyPort = 0;
+    private volatile String proxyTunnelBase = "";
+    private volatile String proxyBase = "";
     private boolean updateChecking = false;
     private long lastUpdateCheckAt = 0;
     private long updateDownloadId = -1;
@@ -175,6 +182,14 @@ public class MainActivity extends Activity {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                         String url = request.getUrl().toString();
+                        if (url.startsWith("about:blank")) return false;
+                        String proxy = proxyBase;
+                        if (proxy != null && !proxy.isEmpty() && (url.equals(proxy) || url.startsWith(proxy + "/"))) {
+                            return false;
+                        }
+                        if (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")) {
+                            return false;
+                        }
                         String base = prefs.getString(KEY_URL, "");
                         if (base != null && !base.isEmpty() && url.startsWith(base)) {
                             return false;
@@ -184,17 +199,16 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                        if (!request.isForMainFrame() || errorShown || dialogOpen || autoRecovering) {
-                            return;
-                        }
-                        errorShown = true;
-                        String email = storedEmail();
-                        if (googleConfigured() && !email.isEmpty()) {
-                            autoDiscoverAndLoad(email, true);
-                            return;
-                        }
-                        Toast.makeText(MainActivity.this, "تعذّر الاتصال بالكمبيوتر", Toast.LENGTH_LONG).show();
-                        showServerDialog(prefs.getString(KEY_URL, ""), true);
+                        handleMainFrameError(request);
+                    }
+
+                    @Override
+                    public void onReceivedHttpError(
+                            WebView view,
+                            WebResourceRequest request,
+                            WebResourceResponse errorResponse) {
+                        if (errorResponse == null || errorResponse.getStatusCode() < 500) return;
+                        handleMainFrameError(request);
                     }
                 });
 
@@ -1039,29 +1053,27 @@ public class MainActivity extends Activity {
 
     private JSONObject exchangeViaDesktop(String base, String code, String redirect, String verifier) throws Exception {
         String url = normalizeUrl(base) + "/api/google/code";
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        conn.setConnectTimeout(12000);
-        conn.setReadTimeout(30000);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         JSONObject body = new JSONObject();
         body.put("code", code);
         body.put("redirectUri", redirect);
         body.put("codeVerifier", verifier);
-        OutputStream os = conn.getOutputStream();
-        os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-        os.close();
-        int status = conn.getResponseCode();
-        InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-        String text = readAll(is);
-        conn.disconnect();
-        JSONObject j = new JSONObject(text == null || text.isEmpty() ? "{}" : text);
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Content-Type", "application/json; charset=utf-8");
+        headers.put("User-Agent", "HeroCodeApp/1.0");
+        TunnelHttp.Response r =
+                TunnelHttp.request(
+                        normalizeUrl(base),
+                        "POST",
+                        "/api/google/code",
+                        headers,
+                        body.toString().getBytes(StandardCharsets.UTF_8),
+                        35000);
+        JSONObject j = new JSONObject(r.body == null || r.body.isEmpty() ? "{}" : r.body);
         String token = j.optString("token", "");
-        if (status >= 400 || token.isEmpty()) {
+        if (r.status >= 400 || token.isEmpty()) {
             String err = j.optString("error", "");
             String msg = err.isEmpty() ? "تعذّر إكمال تسجيل الدخول عبر الكمبيوتر" : err;
-            if (status >= 400 && status < 500) throw new DesktopAuthException(msg);
+            if (r.status >= 400 && r.status < 500) throw new DesktopAuthException(msg);
             throw new Exception(msg);
         }
         return j;
@@ -1173,18 +1185,19 @@ public class MainActivity extends Activity {
     }
 
     private String fetchLatestRelayUrl(String topic) {
-        HttpURLConnection conn = null;
         try {
-            URL u = new URL(RELAY_BASE + "/" + topic + "/json?poll=1&since=all");
-            conn = (HttpURLConnection) u.openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(9000);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", "HeroCodeApp/1.0");
-            int status = conn.getResponseCode();
-            InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            String text = readAllLines(is);
-            if (status != 200) return "";
+            Map<String, String> headers = new HashMap<>();
+            headers.put("User-Agent", "HeroCodeApp/1.0");
+            TunnelHttp.Response r =
+                    TunnelHttp.request(
+                            "https://ntfy.sh",
+                            "GET",
+                            "/" + topic + "/json?poll=1&since=all",
+                            headers,
+                            null,
+                            12000);
+            if (r.status != 200) return "";
+            String text = r.body == null ? "" : r.body;
             String best = "";
             long bestTs = -1;
             for (String line : text.split("\\r?\\n")) {
@@ -1217,29 +1230,22 @@ public class MainActivity extends Activity {
             return best;
         } catch (Exception e) {
             return "";
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
     private boolean pingDesktop(String base) {
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(normalizeUrl(base) + "/api/ping").openConnection();
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", "HeroCodeApp/1.0");
-            int status = conn.getResponseCode();
-            if (status != 200) return false;
-            String text = readAll(conn.getInputStream());
+            Map<String, String> headers = new HashMap<>();
+            headers.put("User-Agent", "HeroCodeApp/1.0");
+            TunnelHttp.Response r =
+                    TunnelHttp.request(normalizeUrl(base), "GET", "/api/ping", headers, null, 6000);
+            if (r.status != 200) return false;
+            String text = r.body;
             if (text == null || text.isEmpty()) return false;
             JSONObject j = new JSONObject(text);
             return "hero-code".equals(j.optString("app", "")) && j.optBoolean("ok", false);
         } catch (Exception e) {
             return false;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
@@ -1315,9 +1321,81 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void handleMainFrameError(WebResourceRequest request) {
+        if (request == null || !request.isForMainFrame() || errorShown || dialogOpen || autoRecovering) {
+            return;
+        }
+        errorShown = true;
+        String email = storedEmail();
+        if (googleConfigured() && !email.isEmpty()) {
+            autoDiscoverAndLoad(email, true);
+            return;
+        }
+        Toast.makeText(MainActivity.this, "تعذّر الاتصال بالكمبيوتر", Toast.LENGTH_LONG).show();
+        showServerDialog(prefs.getString(KEY_URL, ""), true);
+    }
+
+    private synchronized String ensureLocalProxy(String tunnelBase) {
+        String base = normalizeUrl(tunnelBase);
+        if (base.isEmpty()) return "";
+        proxyTunnelBase = base;
+        if (localProxy != null && !localProxy.isClosed() && localProxyPort > 0) {
+            proxyBase = "http://127.0.0.1:" + localProxyPort;
+            return proxyBase;
+        }
+        try {
+            final ServerSocket ss = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+            localProxy = ss;
+            localProxyPort = ss.getLocalPort();
+            proxyBase = "http://127.0.0.1:" + localProxyPort;
+            Thread t =
+                    new Thread(
+                            () -> {
+                                while (true) {
+                                    try {
+                                        final Socket s = ss.accept();
+                                        new Thread(
+                                                        () -> {
+                                                            String baseNow = proxyTunnelBase;
+                                                            String host = "";
+                                                            try {
+                                                                host = Uri.parse(baseNow).getHost();
+                                                            } catch (Exception ignored) {
+                                                                /* تجاهل */
+                                                            }
+                                                            if (host == null || host.isEmpty()) {
+                                                                try {
+                                                                    s.close();
+                                                                } catch (Exception ignored) {
+                                                                    /* تجاهل */
+                                                                }
+                                                                return;
+                                                            }
+                                                            TunnelHttp.proxyConnection(s, host);
+                                                        },
+                                                        "hero-proxy-conn")
+                                                .start();
+                                    } catch (Exception e) {
+                                        if (ss.isClosed()) break;
+                                    }
+                                }
+                            },
+                            "hero-local-proxy");
+            t.setDaemon(true);
+            t.start();
+            return proxyBase;
+        } catch (Exception e) {
+            proxyBase = base;
+            return "";
+        }
+    }
+
     private void loadServer(String base) {
         errorShown = false;
-        web.loadUrl(base + "/m");
+        String clean = normalizeUrl(base);
+        if (clean.isEmpty()) return;
+        String proxy = ensureLocalProxy(clean);
+        web.loadUrl((proxy != null && !proxy.isEmpty() ? proxy : clean) + "/m");
     }
 
     private String normalizeUrl(String raw) {
@@ -1400,10 +1478,14 @@ public class MainActivity extends Activity {
                             () -> {
                                 String found = discoverDesktopUrl(email, 9000);
                                 bridgeDiscovering = false;
+                                final String out;
                                 if (found != null && !found.isEmpty()) {
                                     prefs.edit().putString(KEY_URL, found).apply();
+                                    String proxy = ensureLocalProxy(found);
+                                    out = proxy == null || proxy.isEmpty() ? found : proxy;
+                                } else {
+                                    out = "";
                                 }
-                                final String out = found == null ? "" : found;
                                 runOnUiThread(() -> evalDiscoverCallback(out));
                             },
                             "hero-bridge-discover")
@@ -1502,6 +1584,14 @@ public class MainActivity extends Activity {
             /* تجاهل */
         }
         loopback = null;
+        try {
+            if (localProxy != null) localProxy.close();
+        } catch (Exception ignored) {
+            /* تجاهل */
+        }
+        localProxy = null;
+        localProxyPort = 0;
+        proxyBase = "";
         if (web != null) {
             web.removeCallbacks(updateTick);
         }
