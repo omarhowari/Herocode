@@ -614,6 +614,12 @@ ipcMain.handle('remote:logoutAll', () => (remote ? remote.logoutAll() : null));
 
 ipcMain.handle('remote:restartTunnel', () => (remote ? remote.restartTunnel() : null));
 
+ipcMain.handle('remote:pairing', () => {
+  if (!remote) throw new Error('خادم الهاتف غير جاهز');
+  syncRemoteAccount();
+  return remote.createPairing();
+});
+
 /* ------------------------------- lifecycle ------------------------------- */
 
 const gotLock = app.requestSingleInstanceLock();

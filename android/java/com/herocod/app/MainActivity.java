@@ -71,6 +71,7 @@ public class MainActivity extends Activity {
     private static final String TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
     private static final String RELAY_BASE = "https://ntfy.sh";
     private static final int REQ_CHOOSE_ACCOUNT = 4107;
+    private static final int REQ_SCAN_QR = 4108;
     private static final String KEY_UPDATE_DOWNLOAD_ID = "update_download_id";
     private static final String KEY_UPDATE_DOWNLOAD_VERSION = "update_download_version";
     private static final String KEY_UPDATE_APK_VERSION = "update_apk_version";
@@ -219,10 +220,168 @@ public class MainActivity extends Activity {
         } else {
             showLogin("", false);
         }
+        handlePairIntent(getIntent());
 
         registerDownloadReceiver();
         checkForUpdate(false);
         if (web != null) web.postDelayed(updateTick, UPDATE_CHECK_INTERVAL_MS);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handlePairIntent(intent);
+    }
+
+    private void handlePairIntent(Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        Uri data = intent.getData();
+        if (data.getScheme() == null || !"herocod".equalsIgnoreCase(data.getScheme())) return;
+        String text = data.toString();
+        if (!text.startsWith("herocod://pair")) return;
+        showLogin("", false);
+        handleQrText(text);
+    }
+
+    private void openQrScanner() {
+        loginError.setVisibility(View.GONE);
+        try {
+            startActivityForResult(new Intent(this, QrScanActivity.class), REQ_SCAN_QR);
+        } catch (Exception e) {
+            Toast.makeText(this, "تعذّر فتح الكاميرا", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private String[] parsePairQr(String raw) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) return null;
+        String base = "";
+        String code = "";
+        try {
+            Uri u = Uri.parse(text);
+            if ("herocod".equalsIgnoreCase(String.valueOf(u.getScheme()))
+                    && "pair".equalsIgnoreCase(String.valueOf(u.getHost()))) {
+                base = normalizeUrl(u.getQueryParameter("url"));
+                code = u.getQueryParameter("code");
+            } else {
+                String scheme = u.getScheme();
+                String host = u.getHost();
+                String path = u.getPath();
+                if (scheme == null || host == null || path == null) return null;
+                if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) {
+                    return null;
+                }
+                String baseUrl =
+                        scheme
+                                + "://"
+                                + host
+                                + (u.getPort() > 0 ? ":" + u.getPort() : "");
+                String prefix = "/pair/";
+                if (!path.startsWith(prefix)) return null;
+                code = path.substring(prefix.length());
+                while (code.endsWith("/")) code = code.substring(0, code.length() - 1);
+                base = normalizeUrl(baseUrl);
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        code = code == null ? "" : code.trim().toLowerCase(Locale.ROOT);
+        if (!code.matches("^[a-f0-9]{32}$")) return null;
+        if (base.isEmpty()) return null;
+        Uri bu = Uri.parse(base);
+        String host = bu.getHost();
+        if (host == null) return null;
+        boolean allowed =
+                host.matches("^[a-z0-9-]+\\.trycloudflare\\.com$")
+                        || "127.0.0.1".equals(host)
+                        || "localhost".equals(host);
+        if (!allowed) return null;
+        return new String[] { base, code };
+    }
+
+    private void handleQrText(String text) {
+        String[] pair = parsePairQr(text);
+        if (pair == null) {
+            finishLoginError("رمز QR غير صالح — امسح الرمز الظاهر في إعدادات Hero Code على الكمبيوتر");
+            return;
+        }
+        pairWithDesktop(pair[0], pair[1]);
+    }
+
+    private void pairWithDesktop(final String base, final String code) {
+        setLoginBusy("جارٍ الربط بالكمبيوتر…");
+        new Thread(
+                        () -> {
+                            try {
+                                JSONObject body = new JSONObject();
+                                body.put("code", code);
+                                Map<String, String> headers = new HashMap<>();
+                                headers.put("Content-Type", "application/json; charset=utf-8");
+                                headers.put("User-Agent", "HeroCodeApp/1.0");
+                                TunnelHttp.Response r =
+                                        TunnelHttp.request(
+                                                normalizeUrl(base),
+                                                "POST",
+                                                "/api/pair/claim",
+                                                headers,
+                                                body.toString().getBytes(StandardCharsets.UTF_8),
+                                                20000);
+                                if (r.status != 200) {
+                                    String msg = "";
+                                    try {
+                                        JSONObject j = new JSONObject(r.body);
+                                        msg = j.optString("error", "");
+                                    } catch (Exception ignored) {
+                                        /* تجاهل */
+                                    }
+                                    if (msg.isEmpty()) {
+                                        msg = "تعذّر الربط بالكمبيوتر (رمز " + r.status + ")";
+                                    }
+                                    throw new Exception(msg);
+                                }
+                                JSONObject j = new JSONObject(r.body);
+                                String token = j.optString("token", "");
+                                if (token.isEmpty()) throw new Exception("رد غير صالح من الكمبيوتر");
+                                String email =
+                                        j.optString("email", "").trim().toLowerCase(Locale.ROOT);
+                                String user =
+                                        j.optString(
+                                                "displayName",
+                                                j.optString("username", email));
+                                SharedPreferences.Editor ed =
+                                        prefs.edit()
+                                                .putString(KEY_URL, normalizeUrl(base))
+                                                .putString(KEY_SESSION_TOKEN, token)
+                                                .putString(KEY_SESSION_USER, user)
+                                                .remove(KEY_ID_TOKEN);
+                                if (!email.isEmpty()) ed.putString(KEY_EMAIL, email);
+                                ed.apply();
+                                runOnUiThread(
+                                        () -> {
+                                            if (isFinishing() || isDestroyed()) return;
+                                            Toast.makeText(
+                                                            MainActivity.this,
+                                                            "تم ربط الهاتف بالكمبيوتر بنجاح",
+                                                            Toast.LENGTH_SHORT)
+                                                    .show();
+                                            finishLoginSuccess();
+                                        });
+                            } catch (Exception ex) {
+                                String m = ex.getMessage();
+                                final String msg =
+                                        m != null && !m.isEmpty()
+                                                ? m
+                                                : "تعذّر الربط بالكمبيوتر — تأكد من الاتصال بالإنترنت";
+                                runOnUiThread(
+                                        () -> {
+                                            if (isFinishing() || isDestroyed()) return;
+                                            finishLoginError(msg);
+                                        });
+                            }
+                        },
+                        "hero-qr-pair")
+                .start();
     }
 
     @Override
@@ -619,7 +778,7 @@ public class MainActivity extends Activity {
         v.addView(sub, lp);
 
         TextView heading = new TextView(this);
-        heading.setText("تسجيل الدخول أو إنشاء حساب بحساب Google");
+        heading.setText("اربط هاتفك بالكمبيوتر");
         heading.setTextColor(Color.parseColor("#e9efe9"));
         heading.setTextSize(18);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
@@ -629,7 +788,7 @@ public class MainActivity extends Activity {
         v.addView(heading, lp);
 
         TextView note = new TextView(this);
-        note.setText("استخدم نفس حساب Google المسجّل به على الكمبيوتر.\nسيتم إيجاد الكمبيوتر وربطه تلقائياً بدون نسخ أي رابط.");
+        note.setText("افتح Hero Code على الكمبيوتر ← الإعدادات ← الهاتف، ثم امسح رمز QR هنا.\nيتزامن الهاتف تلقائياً مع الحساب والمحادثات المربوطة على الكمبيوتر.");
         note.setTextColor(Color.parseColor("#a2b7ae"));
         note.setTextSize(14);
         note.setGravity(Gravity.CENTER);
@@ -637,6 +796,31 @@ public class MainActivity extends Activity {
         lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = (int) dp(10);
         v.addView(note, lp);
+
+        Button qrBtn = new Button(this);
+        qrBtn.setText("ربط بالباركود (QR)");
+        qrBtn.setAllCaps(false);
+        qrBtn.setTextColor(Color.parseColor("#06110e"));
+        qrBtn.setTextSize(16);
+        qrBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable qbg = new GradientDrawable();
+        qbg.setColor(Color.parseColor("#35b06a"));
+        qbg.setCornerRadius(dp(12));
+        qrBtn.setBackground(qbg);
+        qrBtn.setPadding((int) dp(16), (int) dp(14), (int) dp(16), (int) dp(14));
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(26);
+        v.addView(qrBtn, lp);
+        qrBtn.setOnClickListener(view -> openQrScanner());
+
+        TextView orText = new TextView(this);
+        orText.setText("أو");
+        orText.setTextColor(Color.parseColor("#a2b7ae"));
+        orText.setTextSize(13);
+        orText.setGravity(Gravity.CENTER);
+        lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(14);
+        v.addView(orText, lp);
 
         loginBtn = new Button(this);
         loginBtn.setText("تسجيل الدخول بحساب Google");
@@ -650,7 +834,7 @@ public class MainActivity extends Activity {
         loginBtn.setBackground(gbg);
         loginBtn.setPadding((int) dp(16), (int) dp(14), (int) dp(16), (int) dp(14));
         lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = (int) dp(26);
+        lp.topMargin = (int) dp(10);
         v.addView(loginBtn, lp);
         loginBtn.setOnClickListener(view -> chooseGoogleAccount());
 
@@ -819,6 +1003,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SCAN_QR) {
+            if (resultCode == RESULT_OK && data != null) {
+                String text = data.getStringExtra(QrScanActivity.EXTRA_RESULT);
+                if (text != null && !text.trim().isEmpty()) handleQrText(text);
+            }
+            return;
+        }
         if (requestCode != REQ_CHOOSE_ACCOUNT) return;
         if (resultCode != RESULT_OK || data == null) return;
         String email = data.getStringExtra(AccountManager.KEY_ACCOUNT_NAME);

@@ -20,6 +20,7 @@
     openTools: new Map(),
     banner: null,
     liveTimer: 0,
+    remotePair: null,
     liveAt: 0,
     attachments: [],
     update: null,
@@ -2789,6 +2790,85 @@
     return { cls: 'off', text: '○ غير متصل' };
   }
 
+  function qrSvgFor(text) {
+    try {
+      const qr = qrcode(0, 'M');
+      qr.addData(String(text || ''));
+      qr.make();
+      return qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true, alt: 'رمز QR للربط' });
+    } catch {
+      return '';
+    }
+  }
+
+  function paintPairBox() {
+    const box = document.getElementById('remote-pair-area');
+    if (!box) return;
+    const url = (state.remote && state.remote.tunnel && state.remote.tunnel.url) || '';
+    if (!url) {
+      box.innerHTML = '';
+      return;
+    }
+    const p = state.remotePair;
+    if (!p || p.url !== url || (!p.svg && !p.error)) {
+      box.innerHTML = '<div class="remote-pair-card"><div class="remote-pair-info"><b>جارٍ إنشاء رمز QR للربط…</b></div></div>';
+      refreshPairing(false);
+      return;
+    }
+    if (p.error) {
+      box.innerHTML = `<div class="remote-pair-card">
+        <div class="remote-pair-info">
+          <b>الربط بالباركود (QR)</b>
+          <p class="step-hint">${escapeHtml(p.error)}</p>
+          <button class="btn-mini" type="button" data-pair-refresh>إعادة المحاولة</button>
+        </div>
+      </div>`;
+    } else {
+      const mins = Math.max(1, Math.ceil((p.expiresAt - Date.now()) / 60000));
+      box.innerHTML = `<div class="remote-pair-card">
+        <div class="remote-qr">${p.svg}</div>
+        <div class="remote-pair-info">
+          <b>الربط بالباركود (QR)</b>
+          <p class="step-hint">افتح تطبيق Hero Code على الهاتف ثم اضغط «ربط بالباركود» ووجّه الكاميرا نحو هذا الرمز. يتم ربط الجهاز تلقائياً بحساب ${
+            p.email ? `<span class="ltr">${escapeHtml(p.email)}</span>` : 'الكمبيوتر'
+          } ومزامنة المحادثات.</p>
+          <p class="step-hint">الرمز صالح لمدة ${mins} دقيقة ولمرة واحدة.</p>
+          <button class="btn-mini" type="button" data-pair-refresh>تجديد الرمز</button>
+        </div>
+      </div>`;
+    }
+    const btn = box.querySelector('[data-pair-refresh]');
+    if (btn) btn.addEventListener('click', () => refreshPairing(true));
+  }
+
+  async function refreshPairing(force) {
+    const url = (state.remote && state.remote.tunnel && state.remote.tunnel.url) || '';
+    if (!url) return;
+    const p = state.remotePair;
+    if (!force && p && p.busy) return;
+    if (!force && p && p.url === url && p.svg && p.expiresAt - Date.now() > 30000) return;
+    state.remotePair = { url, code: '', qr: '', svg: '', email: '', expiresAt: 0, busy: true, error: '' };
+    try {
+      const r = await api.remotePairing();
+      if (!r || !r.ok) throw new Error((r && r.error) || 'تعذّر إنشاء رمز QR');
+      const svg = qrSvgFor(r.qr || r.url + '/pair/' + r.code);
+      if (!svg) throw new Error('تعذّر رسم رمز QR');
+      state.remotePair = {
+        url: r.url || url,
+        code: r.code || '',
+        qr: r.qr || '',
+        svg,
+        email: r.email || '',
+        expiresAt: r.expiresAt || Date.now() + 300000,
+        busy: false,
+        error: '',
+      };
+    } catch (err) {
+      state.remotePair = { url, code: '', qr: '', svg: '', email: '', expiresAt: 0, busy: false, error: cleanErr(err) };
+    }
+    paintPairBox();
+  }
+
   function paintRemoteStatus(st, force) {
     const area = document.getElementById('remote-status-area');
     if (!area || !st) return;
@@ -2808,15 +2888,17 @@
       </div>
       ${
         url
-          ? `<div class="key-row">
+          ? `<div id="remote-pair-area"></div>
+             <div class="key-row" style="margin-top:8px">
               <input type="text" readonly id="remote-url-input" value="${escapeHtml(url)}" />
               <button class="link-btn" type="button" data-copy-remote>نسخ الرابط</button>
               <button class="link-btn" type="button" data-remote-restart>رابط جديد</button>
             </div>`
           : `<div class="key-row"><button class="btn-mini" type="button" data-remote-restart>إعادة إنشاء الرابط</button></div>`
       }
-      <p class="step-hint">الربط تلقائي: سجّل الدخول في تطبيق الهاتف بحساب Google ${st.email ? `نفسه <span class="ltr">${escapeHtml(st.email)}</span> ` : ''}وسيجد هذا الكمبيوتر ويتصل به دون نسخ أي رابط. الرابط أعلاه خيار احتياطي فقط. كل المحادثات مشتركة مع الكمبيوتر، والمهام تُنفَّذ هنا.</p>
-      ${relay.status === 'error' ? `<p class="step-hint">تعذّر تجهيز الربط التلقائي مؤقتاً${relay.error ? ` (${escapeHtml(relay.error)})` : ''} — استخدم الرابط أعلاه مؤقتاً.</p>` : ''}`;
+      <p class="step-hint">الربط الأسرع: امسح رمز QR أعلاه من تطبيق الهاتف (زر «ربط بالباركود»). أو سجّل الدخول في التطبيق بحساب Google ${st.email ? `نفسه <span class="ltr">${escapeHtml(st.email)}</span> ` : ''}وسيجد الكمبيوتر تلقائياً. الرابط أعلاه خيار احتياطي. كل المحادثات مشتركة مع الكمبيوتر، والمهام تُنفَّذ هنا.</p>
+      ${relay.status === 'error' ? `<p class="step-hint">تعذّر تجهيز الربط التلقائي مؤقتاً${relay.error ? ` (${escapeHtml(relay.error)})` : ''} — استخدم رمز QR أو الرابط أعلاه مؤقتاً.</p>` : ''}`;
+    paintPairBox();
     const copyBtn = area.querySelector('[data-copy-remote]');
     if (copyBtn) {
       copyBtn.addEventListener('click', async () => {
@@ -2859,6 +2941,7 @@
       const st = await api.remoteStatus();
       state.remote = st;
       paintRemoteStatus(st, false);
+      if (st && st.tunnel && st.tunnel.url) await refreshPairing(false);
     } catch {
       /* تجاهل */
     }

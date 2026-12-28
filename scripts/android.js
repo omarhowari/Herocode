@@ -294,6 +294,8 @@ function main() {
   ensureKeystore(javaExe, keytoolExe);
 
   const resDir = path.join(androidDir, 'res');
+  const libsDir = path.join(androidDir, 'libs');
+  const libJars = fs.existsSync(libsDir) ? walk(libsDir, []).filter((f) => f.toLowerCase().endsWith('.jar')) : [];
   const javaSrcDir = path.join(androidDir, 'java');
   const compiledRes = path.join(buildDir, 'compiled-res.zip');
   const baseApk = path.join(buildDir, 'base.apk');
@@ -332,11 +334,12 @@ function main() {
   console.log('2/6 javac…');
   const javaFiles = walk(genDir, []).concat(walk(javaSrcDir, [])).filter((f) => f.endsWith('.java'));
   if (!javaFiles.length) throw new Error('لا توجد ملفات Java');
-  run(javacExe, ['-source', '8', '-target', '8', '-encoding', 'UTF-8', '-nowarn', '-classpath', androidJar, '-d', classesDir, ...javaFiles]);
+  const compileCp = [androidJar, ...libJars].join(path.delimiter);
+  run(javacExe, ['-source', '8', '-target', '8', '-encoding', 'UTF-8', '-nowarn', '-classpath', compileCp, '-d', classesDir, ...javaFiles]);
 
   console.log('3/6 d8 (classes.dex)…');
   const classFiles = walk(classesDir, []).filter((f) => f.endsWith('.class'));
-  run(javaExe, ['-cp', d8Jar, 'com.android.tools.r8.D8', '--release', '--lib', androidJar, '--min-api', '24', '--output', dexDir, ...classFiles]);
+  run(javaExe, ['-cp', d8Jar, 'com.android.tools.r8.D8', '--release', '--lib', androidJar, '--min-api', '24', '--output', dexDir, ...classFiles, ...libJars]);
   const dexFile = path.join(dexDir, 'classes.dex');
   if (!fs.existsSync(dexFile)) throw new Error('لم يُنشأ classes.dex');
 

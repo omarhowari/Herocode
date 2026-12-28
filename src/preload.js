@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld('api', {
   remoteSetup: (payload) => ipcRenderer.invoke('remote:setup', payload || {}),
   remoteLogoutAll: () => ipcRenderer.invoke('remote:logoutAll'),
   remoteRestartTunnel: () => ipcRenderer.invoke('remote:restartTunnel'),
+  remotePairing: () => ipcRenderer.invoke('remote:pairing'),
   onSessionsRefresh: (cb) => {
     const listener = () => cb();
     ipcRenderer.on('sessions:refresh', listener);

@@ -11,6 +11,7 @@ const authConfig = require('./auth-config');
 const PORT = 31417;
 const MAX_BODY = 1024 * 1024;
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const PAIR_TTL_MS = 5 * 60 * 1000;
 const MOBILE_DIR = path.join(__dirname, '..', 'mobile');
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -178,6 +179,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
   let serverError = '';
   const tunnel = { proc: null, url: '', status: 'off', error: '', stopping: false, timer: null };
   const relay = { lastUrl: '', lastEmail: '', lastPublishAt: 0, status: 'off', error: '', timer: null, inflight: false };
+  const pairings = new Map();
 
   /* ----------------------------- الحساب ----------------------------- */
 
@@ -260,6 +262,124 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     if (server && server.listening && !tunnel.proc && !tunnel.timer) startTunnel();
     if (tunnel.status === 'online') Promise.resolve(triggerRelayPublish()).catch(() => {});
     return status();
+  }
+
+  function prunePairings() {
+    const now = Date.now();
+    for (const [code, entry] of pairings) {
+      if (!entry || entry.expiresAt <= now) pairings.delete(code);
+    }
+  }
+
+  function createPairing() {
+    prunePairings();
+    if (typeof getEmail === 'function') {
+      try {
+        linkEmailAddress(getEmail());
+      } catch {
+        /* تجاهل */
+      }
+    }
+    const acc = readAccount();
+    if (!acc) return { ok: false, error: 'سجّل الدخول بحساب Google على الكمبيوتر أولاً' };
+    if (!tunnel.url || tunnel.status !== 'online') {
+      return { ok: false, error: 'الرابط الآمن غير جاهز بعد — انتظر ثوانٍ ثم أعد المحاولة' };
+    }
+    let code = '';
+    do {
+      code = crypto.randomBytes(16).toString('hex');
+    } while (pairings.has(code));
+    const expiresAt = Date.now() + PAIR_TTL_MS;
+    pairings.set(code, { expiresAt, email: normalizeEmail(acc.email) });
+    if (pairings.size > 30) {
+      const ordered = [...pairings.entries()].sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+      while (pairings.size > 20) pairings.delete(ordered.shift()[0]);
+    }
+    return {
+      ok: true,
+      code,
+      url: tunnel.url,
+      email: acc.email || '',
+      expiresAt,
+      qr: tunnel.url + '/pair/' + code,
+    };
+  }
+
+  function claimPairing(rawCode) {
+    prunePairings();
+    const code = String(rawCode || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{32}$/.test(code)) return { error: 'رمز الربط غير صالح', code: 400 };
+    const entry = pairings.get(code);
+    if (!entry) {
+      return { error: 'انتهت صلاحية رمز الربط أو تم استخدامه — أنشئ رمز QR جديداً من الكمبيوتر', code: 410 };
+    }
+    pairings.delete(code);
+    if (typeof getEmail === 'function') {
+      try {
+        linkEmailAddress(getEmail());
+      } catch {
+        /* تجاهل */
+      }
+    }
+    const acc = readAccount();
+    if (!acc) return { error: 'فعّل الهاتف من إعدادات الكمبيوتر أولاً', code: 400 };
+    const currentEmail = normalizeEmail(acc.email);
+    if (entry.email && currentEmail && entry.email !== currentEmail) {
+      return { error: 'تغيّر الحساب على الكمبيوتر — أنشئ رمز QR جديداً', code: 409 };
+    }
+    acc.updatedAt = Date.now();
+    const r = issueToken(acc);
+    if (!tunnel.proc) startTunnel();
+    return r;
+  }
+
+  function htmlEscape(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function servePairPage(res, code) {
+    prunePairings();
+    const entry = /^[a-f0-9]{32}$/.test(code) ? pairings.get(code) : null;
+    const active = Boolean(entry && entry.expiresAt > Date.now());
+    const base = tunnel.url || '';
+    const deep = active && base
+      ? 'herocod://pair?url=' + encodeURIComponent(base) + '&code=' + encodeURIComponent(code)
+      : '';
+    const body = active
+      ? `<div class="logo">Hero Code</div>
+         <h1>ربط الهاتف بالكمبيوتر</h1>
+         <p>افتح تطبيق <b>Hero Code</b> على الهاتف، اضغط <b>«ربط بالباركود»</b> ثم امسح رمز QR من شاشة الكمبيوتر.</p>
+         <p>إذا فتحت هذه الصفحة من كاميرا الهاتف مباشرةً اضغط الزر التالي لفتح التطبيق وربطه تلقائياً:</p>
+         <a class="btn" href="${htmlEscape(deep)}">فتح تطبيق Hero Code والربط</a>
+         <p class="hint">الرمز صالح لخمس دقائق ولمرة واحدة فقط.</p>`
+      : `<div class="logo">Hero Code</div>
+         <h1>انتهت صلاحية الرمز</h1>
+         <p>أنشئ رمز QR جديداً من الكمبيوتر: الإعدادات ← الهاتف (التحكم عن بُعد)، ثم امسحه من التطبيق.</p>`;
+    const html = `<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ربط Hero Code</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#071412;color:#e9efe9;font-family:system-ui,"Segoe UI",Tahoma,sans-serif;padding:24px}
+main{max-width:420px;background:#0d1f1b;border:1px solid #1f3b34;border-radius:18px;padding:26px;text-align:center}
+.logo{color:#35b06a;font-weight:800;font-size:22px;margin-bottom:8px}
+h1{font-size:20px;margin:8px 0 14px}
+p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
+.btn{display:inline-block;margin:14px 0 6px;padding:13px 20px;border-radius:12px;background:#35b06a;color:#06110e;font-weight:800;text-decoration:none}
+.hint{font-size:13px;opacity:.8}
+</style></head><body><main>${body}</main></body></html>`;
+    const buf = Buffer.from(html, 'utf8');
+    res.writeHead(active ? 200 : 410, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': buf.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+    res.end(buf);
   }
 
   function linkEmailAddress(email) {
@@ -800,6 +920,11 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     if (method === 'GET' && p === '/m/app.js') return serveMobileFile(res, 'app.js', 'application/javascript; charset=utf-8');
     if (method === 'GET' && p === '/m/style.css') return serveMobileFile(res, 'style.css', 'text/css; charset=utf-8');
 
+    if (method === 'GET' && p.startsWith('/pair/')) {
+      servePairPage(res, p.slice('/pair/'.length));
+      return;
+    }
+
     if (p === '/api/ping' && method === 'GET') {
       return json(res, 200, { app: 'hero-code', ok: true, version, needsSetup: !readAccount(), google: googleConfigured() });
     }
@@ -837,6 +962,13 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
       const r = login(body.username, body.password);
       if (r.error) return json(res, r.code || 400, { error: r.error });
       return json(res, 200, { token: r.token, username: r.username, email: r.email, displayName: r.displayName, version });
+    }
+
+    if (p === '/api/pair/claim' && method === 'POST') {
+      const body = await readBody(req);
+      const r = claimPairing(body.code);
+      if (r.error) return json(res, r.code || 400, { error: r.error });
+      return json(res, 200, r);
     }
 
     const acc = checkAuth(req);
@@ -1095,6 +1227,7 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
     status,
     setupAccount,
     ensureEmailAccount,
+    createPairing,
     logoutAll,
     restartTunnel,
     broadcast,
