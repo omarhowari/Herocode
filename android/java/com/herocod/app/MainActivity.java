@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -24,6 +25,8 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -55,7 +58,9 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -72,6 +77,7 @@ public class MainActivity extends Activity {
     private static final String RELAY_BASE = "https://ntfy.sh";
     private static final int REQ_CHOOSE_ACCOUNT = 4107;
     private static final int REQ_SCAN_QR = 4108;
+    private static final int REQ_PICK_FILES = 4109;
     private static final String KEY_UPDATE_DOWNLOAD_ID = "update_download_id";
     private static final String KEY_UPDATE_DOWNLOAD_VERSION = "update_download_version";
     private static final String KEY_UPDATE_APK_VERSION = "update_apk_version";
@@ -106,6 +112,7 @@ public class MainActivity extends Activity {
     private AlertDialog updateDialog;
     private BroadcastReceiver downloadReceiver;
     private boolean pendingInstallAfterPermission = false;
+    private ValueCallback<Uri[]> filePathCallback;
     private final Runnable updateTick =
             new Runnable() {
                 @Override
@@ -211,6 +218,41 @@ public class MainActivity extends Activity {
                             WebResourceResponse errorResponse) {
                         if (errorResponse == null || errorResponse.getStatusCode() < 500) return;
                         handleMainFrameError(request);
+                    }
+                });
+
+        web.setWebChromeClient(
+                new WebChromeClient() {
+                    @Override
+                    public boolean onShowFileChooser(
+                            WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                        if (filePathCallback != null) {
+                            try {
+                                filePathCallback.onReceiveValue(null);
+                            } catch (Exception ignored) {
+                                /* تجاهل */
+                            }
+                        }
+                        filePathCallback = callback;
+                        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("*/*");
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                        try {
+                            startActivityForResult(Intent.createChooser(intent, "اختر ملفات"), REQ_PICK_FILES);
+                        } catch (Exception e) {
+                            if (filePathCallback != null) {
+                                try {
+                                    filePathCallback.onReceiveValue(null);
+                                } catch (Exception ignored) {
+                                    /* تجاهل */
+                                }
+                                filePathCallback = null;
+                            }
+                            Toast.makeText(MainActivity.this, "تعذّر فتح منتقي الملفات", Toast.LENGTH_SHORT).show();
+                            return false;
+                        }
+                        return true;
                     }
                 });
 
@@ -1025,6 +1067,29 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_FILES) {
+            ValueCallback<Uri[]> cb = filePathCallback;
+            filePathCallback = null;
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    ClipData clip = data.getClipData();
+                    int count = clip.getItemCount();
+                    if (count > 0) {
+                        List<Uri> uris = new ArrayList<>();
+                        for (int i = 0; i < count; i++) {
+                            Uri u = clip.getItemAt(i).getUri();
+                            if (u != null) uris.add(u);
+                        }
+                        if (!uris.isEmpty()) results = uris.toArray(new Uri[0]);
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[] {data.getData()};
+                }
+            }
+            if (cb != null) cb.onReceiveValue(results);
+            return;
+        }
         if (requestCode == REQ_SCAN_QR) {
             if (resultCode == RESULT_OK && data != null) {
                 String text = data.getStringExtra(QrScanActivity.EXTRA_RESULT);
@@ -1823,6 +1888,14 @@ public class MainActivity extends Activity {
                 /* تجاهل */
             }
             updateDialog = null;
+        }
+        if (filePathCallback != null) {
+            try {
+                filePathCallback.onReceiveValue(null);
+            } catch (Exception ignored) {
+                /* تجاهل */
+            }
+            filePathCallback = null;
         }
         if (web != null) {
             web.destroy();

@@ -2178,6 +2178,8 @@
         workspace: session.workspace || state.settings.workspace || null,
       });
       if (state.current && state.current.id === session.id) {
+        clearTimeout(saveTimer);
+        clearTimeout(liveSaveTimer);
         const liveState = state.live;
         const liveErrors = (liveState && liveState.errors) || [];
         session.messages = result && Array.isArray(result.messages) ? result.messages : baseHistory;
@@ -2202,6 +2204,8 @@
       }
     } catch (err) {
       if (state.current && state.current.id === session.id) {
+        clearTimeout(saveTimer);
+        clearTimeout(liveSaveTimer);
         state.running = false;
         state.live = null;
         session.updatedAt = Date.now();

@@ -334,10 +334,27 @@ ipcMain.handle('files:reveal', (_e, relPath) => {
 
 ipcMain.handle('sessions:list', () => store.listSessions());
 ipcMain.handle('sessions:get', (_e, id) => store.getSession(id));
-ipcMain.handle('sessions:save', (_e, session) => store.saveSession(session));
+ipcMain.handle('sessions:save', (_e, session) => {
+  const saved = store.saveSession(session);
+  if (remote && saved && saved.id) {
+    try {
+      remote.notifySessionSaved(saved.id);
+    } catch {
+      /* تجاهل */
+    }
+  }
+  return saved;
+});
 ipcMain.on('sessions:save-sync', (e, session) => {
   try {
-    store.saveSession(session);
+    const saved = store.saveSession(session);
+    if (remote && saved && saved.id) {
+      try {
+        remote.notifySessionSaved(saved.id);
+      } catch {
+        /* تجاهل */
+      }
+    }
     e.returnValue = true;
   } catch {
     e.returnValue = false;
@@ -590,10 +607,23 @@ ipcMain.handle('chat:start', async (event, payload) => {
   try {
     result = await runChat(payload, event.sender);
   } catch (err) {
-    if (remote && sessionId) remote.runDone(sessionId, { stopReason: 'error', messages: (payload && payload.history) || [] });
+    if (remote && sessionId) remote.runDone(sessionId, { stopReason: 'error', messages: (payload && payload.history) || [] }, { deferDrain: true });
     throw err;
   }
-  if (remote && sessionId) remote.runDone(sessionId, result);
+  if (sessionId && result && Array.isArray(result.messages)) {
+    try {
+      const session = store.getSession(sessionId);
+      if (session) {
+        session.messages = result.messages;
+        if (result.model && result.model.key) session.model = result.model.key;
+        session.updatedAt = Date.now();
+        store.saveSession(session);
+      }
+    } catch {
+      /* تجاهل */
+    }
+  }
+  if (remote && sessionId) remote.runDone(sessionId, result, { deferDrain: true });
   return result;
 });
 
@@ -648,6 +678,7 @@ if (!gotLock) {
       store,
       startRun: (payload) => runChat(payload, null),
       stopRun: (sessionId) => stopSession(sessionId),
+      processAttachmentFiles: (paths) => readAttachmentFiles(paths),
       resolveApproval: (approvalId, decision) => resolveApprovalById(approvalId, decision),
       isRunning: (sessionId) => activeRuns.has(sessionId),
       getCatalog: async () => {

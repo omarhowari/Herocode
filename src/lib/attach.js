@@ -255,4 +255,26 @@ async function readAttachments(files, workspace) {
   return out;
 }
 
-module.exports = { readAttachments, fmtSize, MAX_FILES };
+
+function buildUserMessage(text, atts) {
+  const blocks = [];
+  const images = [];
+  const files = [];
+  for (const a of Array.isArray(atts) ? atts : []) {
+    if (!a) continue;
+    files.push({ name: a.name, path: a.path, kind: a.kind, sizeLabel: a.sizeLabel });
+    if (a.kind === 'image' && a.dataUrl) {
+      images.push({ name: a.name, path: a.path, kind: 'image', mime: a.mime, sizeLabel: a.sizeLabel, dataUrl: a.dataUrl });
+      blocks.push(`[صورة مرفقة: ${a.name}${a.path ? ` — المسار: ${a.path}` : ''}]`);
+    } else if (a.kind === 'text') {
+      const mark = a.pdf ? 'ملف PDF مرفق (نص مستخرج آلياً — كل سطر صف والخلايا مفصولة بـ |)' : 'ملف مرفق';
+      blocks.push(`--- ${mark}: ${a.path}${a.truncated ? ' (مقتطع)' : ''} ---\n${a.text}\n--- نهاية الملف ---`);
+    } else {
+      blocks.push(`[تعذّر إرفاق ${a.name}: ${a.note || 'خطأ غير معروف'}]`);
+    }
+  }
+  const content = [text, ...blocks].filter((s) => String(s || '').trim()).join('\n\n');
+  return { content, images, files };
+}
+
+module.exports = { readAttachments, buildUserMessage, fmtSize, MAX_FILES };

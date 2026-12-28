@@ -3,6 +3,9 @@
   const TOKEN_KEY = 'hero.token';
   const USER_KEY = 'hero.user';
   const MODEL_KEY = 'hero.model';
+  const SEND_MODE_KEY = 'hero.sendMode';
+  const MAX_UPLOADS = 10;
+  const MAX_UPLOAD_CLIENT = 14 * 1024 * 1024;
 
   const state = {
     token: localStorage.getItem(TOKEN_KEY) || '',
@@ -28,6 +31,10 @@
     modelSearch: '',
     modelError: '',
     showPasswordForm: false,
+    sendMode: localStorage.getItem(SEND_MODE_KEY) === 'steer' ? 'steer' : 'queue',
+    uploads: [],
+    uploadSeq: 0,
+    stopping: false,
   };
 
   const rootEl = document.documentElement;
@@ -216,6 +223,13 @@
     const el = document.createElement('div');
     el.className = 'toast';
     el.textContent = msg;
+    const wrap = document.querySelector('.composer-wrap');
+    if (wrap) {
+      const r = wrap.getBoundingClientRect();
+      const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+      const bottom = Math.max(12, Math.round(vh - r.top + 8));
+      el.style.bottom = bottom + 'px';
+    }
     document.body.appendChild(el);
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => el.remove(), 2800);
@@ -256,6 +270,143 @@
     }
     if (!res.ok) throw new Error((data && data.error) || `خطأ ${res.status}`);
     return data;
+  }
+
+  function fmtFileSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '';
+    if (n < 1024) return `${n} بايت`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} ك.ب`;
+    return `${(n / (1024 * 1024)).toFixed(1)} م.ب`;
+  }
+
+  async function uploadFileRaw(sessionId, blob, name, signal, retried) {
+    const headers = {
+      'Content-Type': (blob && blob.type) || 'application/octet-stream',
+      'X-File-Name': encodeURIComponent(name || 'ملف'),
+    };
+    if (state.token) headers.Authorization = 'Bearer ' + state.token;
+    let res;
+    try {
+      res = await fetch(
+        `/api/sessions/${encodeURIComponent(sessionId)}/uploads?name=${encodeURIComponent(name || 'ملف')}`,
+        { method: 'POST', headers, body: blob, cache: 'no-store', signal }
+      );
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      tryRediscover();
+      throw new Error('تعذّر رفع الملف — تحقق من الاتصال');
+    }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (e) {
+      /* ليست JSON */
+    }
+    if (res.status === 401) {
+      clearSession();
+      if (!retried && hasGoogleToken()) {
+        const authErr = await exchangeGoogleToken();
+        if (!authErr) return uploadFileRaw(sessionId, blob, name, signal, true);
+        showLogin(authErr);
+        throw new Error(authErr);
+      }
+      showLogin((data && data.error) || 'انتهت الجلسة — سجّل الدخول من جديد');
+      throw new Error('انتهت الجلسة');
+    }
+    if (!res.ok) throw new Error((data && data.error) || `خطأ ${res.status}`);
+    if (!data || !data.attachment || !data.attachment.id) throw new Error('تعذّر معالجة الملف');
+    return data.attachment;
+  }
+
+  function loadBitmap(file) {
+    if (typeof createImageBitmap === 'function') return createImageBitmap(file);
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        resolve(img);
+      };
+      img.onerror = (e) => {
+        URL.revokeObjectURL(url);
+        reject(e || new Error('img'));
+      };
+      img.src = url;
+    });
+  }
+
+  function canvasToBlob(canvas, type, quality) {
+    return new Promise((resolve) => {
+      try {
+        canvas.toBlob((b) => resolve(b), type, quality);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function compressImageFile(file) {
+    const type = String((file && file.type) || '').toLowerCase();
+    if (!type.startsWith('image/') || type === 'image/gif' || type === 'image/svg+xml') return file;
+    const SMALL = 1.8 * 1024 * 1024;
+    let src = null;
+    try {
+      src = await loadBitmap(file);
+      const sw = src.width || src.naturalWidth || 0;
+      const sh = src.height || src.naturalHeight || 0;
+      if (!sw || !sh) return file;
+      const scale = Math.min(1, 2048 / Math.max(sw, sh));
+      if (scale === 1 && file.size <= SMALL) return file;
+      const tw = Math.max(1, Math.round(sw * scale));
+      const th = Math.max(1, Math.round(sh * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = tw;
+      canvas.height = th;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return file;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, tw, th);
+      ctx.drawImage(src, 0, 0, tw, th);
+      let blob = await canvasToBlob(canvas, 'image/jpeg', 0.86);
+      if (blob && blob.size > 2.6 * 1024 * 1024) blob = await canvasToBlob(canvas, 'image/jpeg', 0.76);
+      if (!blob) return file;
+      if (scale === 1 && file.size > 0 && blob.size >= file.size) return file;
+      const baseName = String(file.name || 'صورة').replace(/\.[^.\\/]+$/, '') || 'صورة';
+      return new File([blob], baseName + '.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+    } catch (e) {
+      return file;
+    } finally {
+      try {
+        if (src && typeof src.close === 'function') src.close();
+      } catch (e) {
+        /* تجاهل */
+      }
+    }
+  }
+
+  function revokePreview(it) {
+    if (it && it.previewUrl) {
+      try {
+        URL.revokeObjectURL(it.previewUrl);
+      } catch (e) {
+        /* تجاهل */
+      }
+      it.previewUrl = '';
+    }
+  }
+
+  function discardServerUpload(sid, id) {
+    if (!sid || !id || !state.token) return;
+    try {
+      fetch(`/api/sessions/${encodeURIComponent(sid)}/uploads/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer ' + state.token },
+        cache: 'no-store',
+      }).catch(() => {});
+    } catch (e) {
+      /* تجاهل */
+    }
   }
 
   function clearSession() {
@@ -634,6 +785,9 @@
 
   async function goList(push) {
     stopPolling();
+    resetUploads();
+    state.sending = false;
+    state.stopping = false;
     state.view = 'list';
     state.current = null;
     state.live = null;
@@ -747,6 +901,9 @@
 
   async function openSession(id, push) {
     stopPolling();
+    resetUploads();
+    state.sending = false;
+    state.stopping = false;
     state.view = 'chat';
     state.chatId = id;
     state.current = null;
@@ -779,9 +936,22 @@
       </div>
       <div class="msgs" id="msgs"></div>
       <div class="live" id="live"></div>
-      <div class="composer">
-        <textarea id="input" rows="1" placeholder="اكتب مهمتك هنا…"></textarea>
-        <button class="send-btn" type="button" id="btn-send" title="إرسال">➤</button>
+      <div class="composer-wrap">
+        <div class="mode-bar" id="mode-bar" hidden>
+          <span class="mode-label">أثناء الرد:</span>
+          <div class="mode-seg">
+            <button class="mode-btn" type="button" data-mode="queue">⏳ انتظار</button>
+            <button class="mode-btn" type="button" data-mode="steer">⚡ مقاطعة وتعديل</button>
+          </div>
+        </div>
+        <div class="attach-bar" id="attach-bar" hidden></div>
+        <div class="composer">
+          <input class="file-input" id="file-input" type="file" multiple />
+          <button class="icon-btn" type="button" id="btn-attach" title="إرفاق ملفات">📎</button>
+          <textarea id="input" rows="1" placeholder="اكتب مهمتك هنا…"></textarea>
+          <button class="send-btn stop" type="button" id="btn-stop" title="إيقاف" hidden>■</button>
+          <button class="send-btn" type="button" id="btn-send" title="إرسال">➤</button>
+        </div>
       </div>
       <div id="model-sheet" class="sheet-wrap" hidden></div>
     </div>`;
@@ -803,12 +973,41 @@
       updateComposer(false);
       if (!state.userScrolled) requestAnimationFrame(pinChatBottom);
     });
-    const sendBtn = document.getElementById('btn-send');
-    sendBtn.addEventListener('pointerdown', () => {
+    const captureFocus = () => {
       sendPressedWithInput = state.inputFocused || document.activeElement === input;
-    });
+    };
+    const sendBtn = document.getElementById('btn-send');
+    sendBtn.addEventListener('pointerdown', captureFocus);
     sendBtn.addEventListener('mousedown', (e) => e.preventDefault());
-    sendBtn.addEventListener('click', onSendOrStop);
+    sendBtn.addEventListener('click', onSend);
+    const stopBtn = document.getElementById('btn-stop');
+    if (stopBtn) {
+      stopBtn.addEventListener('pointerdown', captureFocus);
+      stopBtn.addEventListener('mousedown', (e) => e.preventDefault());
+      stopBtn.addEventListener('click', onStopClick);
+    }
+    const attachBtn = document.getElementById('btn-attach');
+    const fileInput = document.getElementById('file-input');
+    if (attachBtn && fileInput) {
+      attachBtn.addEventListener('click', () => {
+        if (state.sending) return;
+        try {
+          fileInput.click();
+        } catch (e) {
+          toast('تعذّر فتح منتقي الملفات');
+        }
+      });
+      fileInput.addEventListener('change', () => {
+        const files = fileInput.files ? Array.from(fileInput.files) : [];
+        fileInput.value = '';
+        if (files.length) addFiles(files);
+      });
+    }
+    document.querySelectorAll('#mode-bar [data-mode]').forEach((b) => {
+      b.addEventListener('click', () => setSendMode(b.dataset.mode));
+    });
+    renderAttachments();
+    updateComposer(false);
     const msgs = document.getElementById('msgs');
     msgs.addEventListener(
       'scroll',
@@ -854,13 +1053,29 @@
     }
   }
 
+  function filesHtml(files) {
+    const list = (Array.isArray(files) ? files : []).filter(Boolean);
+    if (!list.length) return '';
+    return `<div class="msg-files">${list
+      .map((f) => {
+        const icon = f.kind === 'image' ? '🖼' : f.pdf ? '📕' : '📄';
+        const size = f.sizeLabel ? `<span class="file-pill-size">${escapeHtml(f.sizeLabel)}</span>` : '';
+        return `<span class="file-pill" title="${escapeHtml(f.name || 'ملف')}"><span class="file-pill-ico">${icon}</span><span class="file-pill-name">${escapeHtml(
+          f.name || 'ملف'
+        )}</span>${size}</span>`;
+      })
+      .join('')}</div>`;
+  }
+
   function renderMessages(session) {
     const msgs = (session && session.messages) || [];
     const out = [];
     for (const m of msgs) {
       if (!m) continue;
       if (m.role === 'user') {
-        out.push(`<div class="msg user">${fmt(m.display || m.content || '')}</div>`);
+        const display = m.display != null ? m.display : m.content || '';
+        const body = String(display || '').trim() ? fmt(display) : '';
+        out.push(`<div class="msg user">${body}${filesHtml(m.files)}</div>`);
       } else if (m.role === 'assistant') {
         const body = m.content ? fmt(m.content) : '';
         if (!body) continue;
@@ -868,6 +1083,16 @@
       }
     }
     return out.join('');
+  }
+
+  function pendingBubble(p) {
+    const display = String((p && p.display) || '');
+    const body = display.trim() ? fmt(display) : '';
+    const tag =
+      p.mode === 'steer'
+        ? '<span class="pending-tag steer">⚡ تعديل فوري</span>'
+        : '<span class="pending-tag queue">⏳ في الانتظار</span>';
+    return `<div class="pending-wrap">${tag}<div class="msg user pending-msg">${body}${filesHtml(p.files)}</div></div>`;
   }
 
   function approvalCard(a) {
@@ -929,6 +1154,7 @@
     if (live.running && !live.text && !live.approval) {
       parts.push(`<div class="typing">${live.activeModel && live.activeModel.name ? escapeHtml(live.activeModel.name) + ' يعمل' : 'جارٍ التفكير'}…</div>`);
     }
+    for (const p of live.pending || []) parts.push(pendingBubble(p));
     return parts.join('');
   }
 
@@ -976,26 +1202,240 @@
     updateComposer(running);
   }
 
-  function updateComposer(running) {
-    const btn = document.getElementById('btn-send');
-    const input = document.getElementById('input');
-    if (!btn || !input) return;
-    if (running || (state.live && state.live.running)) {
-      btn.classList.add('stop');
-      btn.textContent = '■';
-      btn.title = 'إيقاف';
-      btn.disabled = false;
-      input.disabled = false;
-    } else {
-      btn.classList.remove('stop');
-      btn.textContent = '➤';
-      btn.title = 'إرسال';
-      btn.disabled = state.sending || !input.value.trim();
-      input.disabled = false;
+  function renderAttachments() {
+    const bar = document.getElementById('attach-bar');
+    if (!bar) return;
+    const items = state.uploads || [];
+    if (!items.length) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    bar.hidden = false;
+    bar.innerHTML = items
+      .map((it) => {
+        const meta =
+          it.status === 'uploading' ? 'جارٍ الرفع…' : it.status === 'error' ? it.error || 'فشل الرفع' : it.sizeLabel || '';
+        const thumb = it.previewUrl
+          ? `<img class="att-thumb" src="${escapeHtml(it.previewUrl)}" alt="">`
+          : `<span class="att-ico">${it.kind === 'image' ? '🖼' : it.pdf ? '📕' : '📄'}</span>`;
+        return `<div class="att-chip ${it.status === 'error' ? 'err' : ''} ${it.status === 'uploading' ? 'busy' : ''}" title="${escapeHtml(it.name)}">
+          ${thumb}
+          <span class="att-info"><span class="att-name">${escapeHtml(it.name)}</span><span class="att-meta">${escapeHtml(meta)}</span></span>
+          <button class="att-x" type="button" data-remove-upload="${escapeHtml(it.key)}" title="إزالة">×</button>
+        </div>`;
+      })
+      .join('');
+    bar.querySelectorAll('[data-remove-upload]').forEach((b) => {
+      b.addEventListener('click', () => removeUpload(b.dataset.removeUpload));
+    });
+  }
+
+  function addFiles(files) {
+    if (!state.chatId) return;
+    const arr = Array.from(files || []);
+    if (!arr.length) return;
+    const room = MAX_UPLOADS - state.uploads.length;
+    if (room <= 0) {
+      toast(`الحد الأقصى ${MAX_UPLOADS} مرفقات`);
+      return;
+    }
+    if (arr.length > room) toast(`يمكن إرفاق ${MAX_UPLOADS} ملفات كحد أقصى`);
+    arr.slice(0, room).forEach((file) => startUpload(file));
+  }
+
+  function startUpload(file) {
+    const key = 'u-' + ++state.uploadSeq;
+    const type = String((file && file.type) || '').toLowerCase();
+    const item = {
+      key,
+      name: (file && file.name) || 'ملف',
+      size: (file && file.size) || 0,
+      sizeLabel: fmtFileSize((file && file.size) || 0),
+      kind: type.startsWith('image/') ? 'image' : 'file',
+      status: 'uploading',
+      error: '',
+      id: '',
+      pdf: false,
+      truncated: false,
+      previewUrl: '',
+      controller: null,
+    };
+    if (type.startsWith('image/') && !type.includes('svg')) {
+      try {
+        item.previewUrl = URL.createObjectURL(file);
+      } catch (e) {
+        /* تجاهل */
+      }
+    }
+    state.uploads.push(item);
+    if (!type.startsWith('image/') && item.size > MAX_UPLOAD_CLIENT) {
+      item.status = 'error';
+      item.error = 'يتجاوز الحد 14 م.ب';
+      renderAttachments();
+      updateComposer(false);
+      return;
+    }
+    renderAttachments();
+    updateComposer(false);
+    const sessionId = state.chatId;
+    (async () => {
+      try {
+        let prepared = file;
+        if (type.startsWith('image/')) {
+          prepared = await compressImageFile(file);
+          if (!state.uploads.includes(item)) return;
+          if (prepared !== file) {
+            revokePreview(item);
+            item.name = prepared.name || item.name;
+            item.size = prepared.size || 0;
+            item.sizeLabel = fmtFileSize(prepared.size || 0);
+            item.kind = 'image';
+            try {
+              item.previewUrl = URL.createObjectURL(prepared);
+            } catch (e) {
+              /* تجاهل */
+            }
+            renderAttachments();
+          }
+          if ((prepared.size || 0) > MAX_UPLOAD_CLIENT) throw new Error('حجم الصورة يتجاوز الحد 14 م.ب');
+        } else if ((prepared.size || 0) > MAX_UPLOAD_CLIENT) {
+          throw new Error('يتجاوز الحد 14 م.ب');
+        }
+        if (!state.uploads.includes(item) || state.chatId !== sessionId) return;
+        const controller = new AbortController();
+        item.controller = controller;
+        const att = await uploadFileRaw(sessionId, prepared, item.name, controller.signal);
+        if (!state.uploads.includes(item)) {
+          discardServerUpload(sessionId, att.id);
+          return;
+        }
+        item.id = att.id;
+        item.name = att.name || item.name;
+        item.kind = att.kind || item.kind;
+        item.sizeLabel = att.sizeLabel || item.sizeLabel;
+        item.pdf = Boolean(att.pdf);
+        item.truncated = Boolean(att.truncated);
+        item.status = 'ready';
+        item.error = '';
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (!state.uploads.includes(item)) return;
+        item.status = 'error';
+        item.error = String((err && err.message) || err);
+      } finally {
+        item.controller = null;
+        if (state.uploads.includes(item)) {
+          renderAttachments();
+          updateComposer(false);
+        }
+      }
+    })();
+  }
+
+  function dropUploads(items, discardServer) {
+    const sid = state.chatId;
+    let changed = false;
+    for (const it of items || []) {
+      if (!it) continue;
+      if (it.controller) {
+        try {
+          it.controller.abort();
+        } catch (e) {
+          /* تجاهل */
+        }
+        it.controller = null;
+      }
+      revokePreview(it);
+      if (discardServer && it.id) discardServerUpload(sid, it.id);
+      const idx = state.uploads.indexOf(it);
+      if (idx >= 0) {
+        state.uploads.splice(idx, 1);
+        changed = true;
+      }
+    }
+    if (changed) {
+      renderAttachments();
+      updateComposer(false);
     }
   }
 
-  async function onSendOrStop() {
+  function removeUpload(key) {
+    const it = state.uploads.find((u) => u.key === key);
+    if (it) dropUploads([it], true);
+  }
+
+  function resetUploads() {
+    const arr = (state.uploads || []).slice();
+    if (!arr.length) return;
+    const sid = state.chatId;
+    for (const it of arr) {
+      if (it.controller) {
+        try {
+          it.controller.abort();
+        } catch (e) {
+          /* تجاهل */
+        }
+        it.controller = null;
+      }
+      revokePreview(it);
+      if (it.id) discardServerUpload(sid, it.id);
+    }
+    state.uploads = [];
+  }
+
+  function setSendMode(mode) {
+    const next = mode === 'steer' ? 'steer' : 'queue';
+    if (state.sendMode === next) return;
+    state.sendMode = next;
+    try {
+      localStorage.setItem(SEND_MODE_KEY, next);
+    } catch (e) {
+      /* تجاهل */
+    }
+    updateComposer(false);
+    toast(next === 'steer' ? '⚡ سيتم إيقاف الرد الحالي وتنفيذ رسالتك فوراً' : '⏳ ستنتظر رسالتك انتهاء الرد الحالي');
+  }
+
+  function updateComposer(running) {
+    const btn = document.getElementById('btn-send');
+    const input = document.getElementById('input');
+    const stopBtn = document.getElementById('btn-stop');
+    const attachBtn = document.getElementById('btn-attach');
+    const modeBar = document.getElementById('mode-bar');
+    if (!btn || !input) return;
+    const isRunning = Boolean(running || (state.live && state.live.running));
+    const pendingCount = state.live && Array.isArray(state.live.pending) ? state.live.pending.length : 0;
+    const busy = isRunning || pendingCount > 0;
+    const uploading = (state.uploads || []).some((u) => u.status === 'uploading');
+    const ready = (state.uploads || []).filter((u) => u.status === 'ready' && u.id);
+    const hasText = Boolean(input.value && input.value.trim());
+    if (modeBar) {
+      modeBar.hidden = !busy;
+      const q = modeBar.querySelector('[data-mode="queue"]');
+      const st = modeBar.querySelector('[data-mode="steer"]');
+      if (q) q.classList.toggle('selected', state.sendMode !== 'steer');
+      if (st) st.classList.toggle('selected', state.sendMode === 'steer');
+    }
+    input.placeholder = busy
+      ? state.sendMode === 'steer'
+        ? 'اكتب تعديلك الفوري…'
+        : 'اكتب رسالة إضافية…'
+      : 'اكتب مهمتك هنا…';
+    btn.classList.remove('stop');
+    btn.classList.toggle('mode-steer', busy && state.sendMode === 'steer');
+    btn.classList.toggle('mode-queue', busy && state.sendMode !== 'steer');
+    btn.textContent = '➤';
+    btn.title = busy ? (state.sendMode === 'steer' ? 'إرسال فوري (مقاطعة الرد الحالي)' : 'إرسال وانتظار الدور') : 'إرسال';
+    btn.disabled = state.sending || uploading || (!hasText && !ready.length);
+    if (attachBtn) attachBtn.disabled = state.sending;
+    if (stopBtn) {
+      stopBtn.hidden = !busy;
+      stopBtn.disabled = state.stopping;
+    }
+  }
+
+  async function onSend() {
     const input = document.getElementById('input');
     const wasFocused = sendPressedWithInput || state.inputFocused || document.activeElement === input;
     sendPressedWithInput = false;
@@ -1010,54 +1450,126 @@
         handleViewportChange();
       });
     };
-    const live = state.live;
-    if (live && live.running) {
-      try {
-        await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/stop', { method: 'POST', body: {} });
-        toast('جارٍ إيقاف الطلب…');
-        restoreInput();
-        setTimeout(() => tick(false), 600);
-      } catch (err) {
-        toast(String((err && err.message) || err));
-      }
+    if (!state.chatId || state.sending) {
+      restoreInput();
+      return;
+    }
+    if ((state.uploads || []).some((u) => u.status === 'uploading')) {
+      toast('انتظر اكتمال رفع المرفقات…');
+      restoreInput();
       return;
     }
     const text = (input && input.value.trim()) || '';
-    if (!text || state.sending) return;
-    if (!state.chatId) return;
+    const ready = (state.uploads || []).filter((u) => u.status === 'ready' && u.id);
+    if (!text && !ready.length) {
+      restoreInput();
+      return;
+    }
+    const live = state.live;
+    const busy = Boolean(live && (live.running || (Array.isArray(live.pending) && live.pending.length)));
+    const mode = state.sendMode === 'steer' ? 'steer' : 'queue';
     state.sending = true;
     state.userScrolled = false;
     updateComposer(false);
     try {
       const body = state.modelKey ? { text, modelKey: state.modelKey, autoRoute: false } : { text, autoRoute: true };
-      await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/chat', { method: 'POST', body });
-      input.value = '';
-      input.style.height = 'auto';
-      state.sending = false;
-      state.lastSig = '';
-      // إظهار رسالة المستخدم فوراً حتى قبل وصول الرد
-      if (state.current) {
-        state.current.messages = (state.current.messages || []).concat([{ role: 'user', content: text, display: text }]);
-        if (!state.current.title || state.current.title === 'جلسة جديدة') state.current.title = text.slice(0, 46);
+      const filesMeta = ready.map((u) => ({
+        name: u.name,
+        kind: u.kind,
+        sizeLabel: u.sizeLabel || '',
+        pdf: Boolean(u.pdf),
+      }));
+      if (ready.length) body.attachmentIds = ready.map((u) => u.id);
+      if (busy) body.mode = mode;
+      const res = await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/chat', { method: 'POST', body });
+      if (input) {
+        input.value = '';
+        input.style.height = 'auto';
       }
-      updateChat(true);
-      tick(false);
+      state.sending = false;
+      dropUploads(ready, false);
+      state.lastSig = '';
+      if (res && res.queued) {
+        const appliedMode = res.mode || mode;
+        if (state.live) {
+          state.live = Object.assign({}, state.live, {
+            pending: (state.live.pending || []).concat([
+              {
+                id: 'local-' + Date.now(),
+                mode: appliedMode,
+                display: text,
+                files: filesMeta,
+                createdAt: Date.now(),
+              },
+            ]),
+          });
+        }
+        toast(appliedMode === 'steer' ? '⚡ سيتم إيقاف الرد الحالي وتنفيذ تعديلك فوراً' : '⏳ تمت إضافة رسالتك إلى الانتظار');
+        updateChat(true);
+      } else {
+        if (state.current) {
+          state.current.messages = (state.current.messages || []).concat([
+            { role: 'user', content: text, display: text, files: filesMeta },
+          ]);
+          const seed = text || (filesMeta[0] && filesMeta[0].name) || 'مرفقات';
+          if (!state.current.title || state.current.title === 'جلسة جديدة') state.current.title = seed.slice(0, 46);
+        }
+        updateChat(true);
+      }
       restoreInput();
-      if (state.polling) {
+      if (!state.polling) startPolling();
+      else {
         clearTimeout(state.pollTimer);
         state.pollTimer = setTimeout(async function loop() {
           if (!state.polling || state.view !== 'chat') return;
           await tick(false);
           if (state.polling && state.view === 'chat') state.pollTimer = setTimeout(loop, state.live && state.live.running ? 800 : 1500);
-        }, 350);
+        }, 250);
       }
     } catch (err) {
       state.sending = false;
       updateComposer(false);
       toast(String((err && err.message) || err));
-      if (state.current) {
-        // إزالة الرسالة المتفائلة إن فشل الإرسال
-      }
+      restoreInput();
+    }
+  }
+
+  async function onStopClick() {
+    const input = document.getElementById('input');
+    const wasFocused = sendPressedWithInput || state.inputFocused || document.activeElement === input;
+    sendPressedWithInput = false;
+    const restoreInput = () => {
+      if (!wasFocused || !input) return;
+      requestAnimationFrame(() => {
+        try {
+          input.focus({ preventScroll: true });
+        } catch (e) {
+          input.focus();
+        }
+        handleViewportChange();
+      });
+    };
+    if (!state.chatId || state.stopping) {
+      restoreInput();
+      return;
+    }
+    state.stopping = true;
+    updateComposer(false);
+    try {
+      const r = await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/stop', { method: 'POST', body: {} });
+      const cleared = Number(r && r.cleared) || 0;
+      if (state.live) state.live = Object.assign({}, state.live, { pending: [] });
+      state.lastSig = '';
+      updateChat(true);
+      toast(cleared > 0 ? `تم إيقاف الرد وإلغاء ${cleared} رسالة منتظرة` : 'جارٍ إيقاف الطلب…');
+      restoreInput();
+      setTimeout(() => tick(false), 600);
+    } catch (err) {
+      toast(String((err && err.message) || err));
+      restoreInput();
+    } finally {
+      state.stopping = false;
+      updateComposer(false);
     }
   }
 

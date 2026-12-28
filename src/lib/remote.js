@@ -7,9 +7,11 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const permissions = require('./permissions');
 const authConfig = require('./auth-config');
+const { readAttachments, buildUserMessage, MAX_FILES } = require('./attach');
 
 const PORT = 31417;
 const MAX_BODY = 1024 * 1024;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PAIR_TTL_MS = 5 * 60 * 1000;
 const MOBILE_DIR = path.join(__dirname, '..', 'mobile');
@@ -163,7 +165,7 @@ function newLive() {
   };
 }
 
-function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning, onSessionsChange, getCatalog, getEmail, port = PORT }) {
+function createRemote({ dataDir, version, store, startRun, stopRun, resolveApproval, isRunning, onSessionsChange, getCatalog, getEmail, processAttachmentFiles, port = PORT }) {
   const notifySessions = () => {
     try {
       if (typeof onSessionsChange === "function") onSessionsChange();
@@ -175,6 +177,9 @@ function createRemote({ dataDir, version, store, startRun, stopRun, resolveAppro
   const infoFile = path.join(dataDir, 'remote-info.json');
   const failLock = { count: 0, until: 0 };
   const live = new Map();
+  const pending = new Map(); // sessionId -> { steer: [], queue: [] }
+  const uploads = new Map(); // sessionId -> Map(uploadId -> attachment)
+  const saveWaiters = new Map(); // sessionId -> timer for desktop-saved sessions
   let server = null;
   let serverError = '';
   const tunnel = { proc: null, url: '', status: 'off', error: '', stopping: false, timer: null };
@@ -594,9 +599,43 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
     }
   }
 
-  function runDone(sessionId, result) {
-    const l = live.get(sessionId);
-    if (!l) return;
+  function drainPending(sessionId) {
+    const p = pending.get(sessionId);
+    if (!p) return;
+    if (isSessionBusy(sessionId)) return;
+    const next = p.steer.shift() || p.queue.shift();
+    if (!next) {
+      pending.delete(sessionId);
+      return;
+    }
+    if (!p.steer.length && !p.queue.length) pending.delete(sessionId);
+    const session = store.getSession(sessionId);
+    if (!session) return;
+    const settings = store.getSettings();
+    if (!Array.isArray(session.messages)) session.messages = [];
+    if (!session.title || session.title === 'جلسة جديدة') {
+      const seed = next.display || (next.files && next.files[0] && next.files[0].name) || 'مرفقات';
+      session.title = String(seed).slice(0, 46).replace(/\s+/g, ' ');
+    }
+    session.messages.push(next.message);
+    session.updatedAt = Date.now();
+    store.saveSession(session);
+    notifySessions();
+    live.set(sessionId, newLive());
+    const reqModel = typeof next.modelKey === 'string' ? next.modelKey.trim().slice(0, 200) : '';
+    const modelKey = reqModel || session.model || settings.model || null;
+    const workspace = session.workspace || settings.workspace || null;
+    runChatRemote(sessionId, session.messages.slice(), modelKey, workspace, next.extra || {});
+  }
+
+  function runDone(sessionId, result, opts) {
+    const o = opts || {};
+    let l = live.get(sessionId);
+    if (!l) {
+      if (!pendingCount(sessionId)) return;
+      l = newLive();
+      live.set(sessionId, l);
+    }
     l.running = false;
     l.text = '';
     l.reasoning = '';
@@ -608,6 +647,82 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
       at: Date.now(),
       model: result && result.model ? { key: result.model.key, name: result.model.name } : null,
     };
+    if (o.deferDrain && pendingCount(sessionId) > 0) {
+      clearTimeout(saveWaiters.get(sessionId));
+      const t = setTimeout(() => {
+        saveWaiters.delete(sessionId);
+        drainPending(sessionId);
+      }, 2500);
+      if (t.unref) t.unref();
+      saveWaiters.set(sessionId, t);
+      return;
+    }
+    drainPending(sessionId);
+  }
+
+  function notifySessionSaved(sessionId) {
+    const t = saveWaiters.get(sessionId);
+    if (!t) return;
+    clearTimeout(t);
+    saveWaiters.delete(sessionId);
+    if (!isSessionBusy(sessionId)) drainPending(sessionId);
+  }
+
+  function cleanupPendingFiles(p) {
+    if (!p) return;
+    const root = path.resolve(dataDir, 'remote-uploads');
+    for (const item of [...p.steer, ...p.queue]) {
+      const files = item && item.message && Array.isArray(item.message.files) ? item.message.files : [];
+      for (const f of files) {
+        if (!f || typeof f.path !== 'string' || !f.path) continue;
+        const rel = path.relative(root, path.resolve(f.path));
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+        try {
+          fs.unlinkSync(f.path);
+        } catch {
+          /* تجاهل */
+        }
+      }
+    }
+  }
+
+  function clearPending(sessionId) {
+    const p = pending.get(sessionId);
+    const count = p ? p.steer.length + p.queue.length : 0;
+    cleanupPendingFiles(p);
+    pending.delete(sessionId);
+    const t = saveWaiters.get(sessionId);
+    if (t) {
+      clearTimeout(t);
+      saveWaiters.delete(sessionId);
+    }
+    return count;
+  }
+
+  function pendingList(sessionId) {
+    const p = pending.get(sessionId);
+    return p ? [...p.steer, ...p.queue] : [];
+  }
+
+  function pendingSummary(sessionId) {
+    return pendingList(sessionId).map((item) => ({
+      id: item.id,
+      mode: item.mode || 'queue',
+      display: item.display || '',
+      files: item.files || [],
+      createdAt: item.createdAt || 0,
+    }));
+  }
+
+  function pendingCount(sessionId) {
+    return pendingList(sessionId).length;
+  }
+
+  function isSessionBusy(sessionId) {
+    const l = live.get(sessionId);
+    if (l && l.running) return true;
+    if (typeof isRunning === 'function' && isRunning(sessionId)) return true;
+    return false;
   }
 
   function snapshot(sessionId) {
@@ -627,6 +742,7 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
       activeModel: l.activeModel,
       taskKind: l.taskKind,
       done: l.done,
+      pending: pendingSummary(sessionId),
     };
   }
 
@@ -854,6 +970,57 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
     });
   }
 
+  function readRawBody(req, limit) {
+    return new Promise((resolve, reject) => {
+      let size = 0;
+      const chunks = [];
+      let done = false;
+      req.on('data', (c) => {
+        if (done) return;
+        size += c.length;
+        if (size > limit) {
+          done = true;
+          reject(Object.assign(new Error('too-large'), { statusCode: 413 }));
+          try {
+            req.resume();
+          } catch {
+            /* تجاهل */
+          }
+        } else {
+          chunks.push(c);
+        }
+      });
+      req.on('end', () => {
+        if (done) return;
+        done = true;
+        resolve(Buffer.concat(chunks));
+      });
+      req.on('error', (err) => {
+        if (done) return;
+        done = true;
+        reject(err);
+      });
+    });
+  }
+
+  function cleanUploadName(raw, mime) {
+    let name = '';
+    try {
+      name = decodeURIComponent(String(raw || ''));
+    } catch {
+      name = String(raw || '');
+    }
+    name = name.replace(/[\\/]/g, '_').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 180);
+    if (!name || name === '.' || name === '..') name = 'ملف';
+    if (!path.extname(name)) {
+      const mt = String(mime || '').toLowerCase();
+      const ext =
+        mt === 'image/png' ? '.png' : mt === 'image/jpeg' ? '.jpg' : mt === 'image/gif' ? '.gif' : mt === 'image/webp' ? '.webp' : mt === 'application/pdf' ? '.pdf' : '';
+      if (ext) name += ext;
+    }
+    return name;
+  }
+
   function serveMobileFile(res, name, type) {
     let data;
     try {
@@ -871,7 +1038,7 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
       'Content-Security-Policy':
-        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     });
     res.end(data);
   }
@@ -900,6 +1067,7 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
         l.errors.push(String((err && err.message) || err));
         l.done = { stopReason: 'error', at: Date.now(), model: null };
       }
+      drainPending(sessionId);
     }
   }
 
@@ -1064,10 +1232,11 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
       return json(res, 200, { session });
     }
 
-    const m = p.match(/^\/api\/sessions\/([A-Za-z0-9_-]+)(?:\/(chat|stop|approval))?$/);
+    const m = p.match(/^\/api\/sessions\/([A-Za-z0-9_-]+)(?:\/(chat|stop|approval|uploads)(?:\/([A-Za-z0-9_-]+))?)?$/);
     if (m) {
       const sid = m[1];
       const action = m[2] || '';
+      const subId = m[3] || '';
       if (!SESSION_ID_RE.test(sid)) return json(res, 400, { error: 'معرّف جلسة غير صالح' });
 
       if (!action && method === 'GET') {
@@ -1077,6 +1246,13 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
       }
 
       if (!action && method === 'DELETE') {
+        clearPending(sid);
+        uploads.delete(sid);
+        try {
+          fs.rmSync(path.join(dataDir, 'remote-uploads', sid), { recursive: true, force: true });
+        } catch {
+          /* تجاهل */
+        }
         try {
           stopRun(sid);
         } catch {
@@ -1088,44 +1264,169 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
         return json(res, 200, { ok: true });
       }
 
+      if (action === 'uploads' && method === 'DELETE' && subId) {
+        const map = uploads.get(sid);
+        const att = map && map.get(subId);
+        if (map) map.delete(subId);
+        if (att && att.path) {
+          try {
+            fs.unlinkSync(att.path);
+          } catch {
+            /* تجاهل */
+          }
+        }
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === 'uploads' && method === 'POST') {
+        const session = store.getSession(sid);
+        if (!session) return json(res, 404, { error: 'الجلسة غير موجودة' });
+        let map = uploads.get(sid);
+        if (!map) {
+          map = new Map();
+          uploads.set(sid, map);
+        }
+        if (map.size >= MAX_FILES) return json(res, 400, { error: `الحد الأقصى ${MAX_FILES} مرفقات` });
+        const name = cleanUploadName(req.headers['x-file-name'] || u.searchParams.get('name'), req.headers['content-type']);
+        let raw = null;
+        try {
+          raw = await readRawBody(req, MAX_UPLOAD_BYTES);
+        } catch (err) {
+          const tooBig = err && err.statusCode === 413;
+          return json(res, tooBig ? 413 : 400, {
+            error: tooBig ? 'حجم الملف يتجاوز الحد (15 ميغابايت)' : 'تعذّر رفع الملف',
+          });
+        }
+        if (!raw || !raw.length) return json(res, 400, { error: 'الملف فارغ' });
+        const id = `up-${crypto.randomBytes(9).toString('hex')}`;
+        const dir = path.join(dataDir, 'remote-uploads', sid);
+        fs.mkdirSync(dir, { recursive: true });
+        const filePath = path.join(dir, `${id}-${name}`);
+        fs.writeFileSync(filePath, raw);
+        let list = null;
+        try {
+          const workspace = store.getSettings().workspace || null;
+          list = typeof processAttachmentFiles === 'function' ? await processAttachmentFiles([filePath]) : await readAttachments([filePath], workspace);
+        } catch (err) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            /* تجاهل */
+          }
+          return json(res, 400, { error: `تعذّر معالجة الملف: ${String((err && err.message) || err)}` });
+        }
+        const att = Array.isArray(list) ? list[0] : null;
+        if (!att || att.kind === 'error') {
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            /* تجاهل */
+          }
+          return json(res, 400, { error: (att && (att.note || att.error)) || 'نوع الملف غير مدعوم' });
+        }
+        att.id = id;
+        att.name = name;
+        map.set(id, att);
+        return json(res, 200, {
+          ok: true,
+          attachment: {
+            id,
+            name: att.name,
+            kind: att.kind,
+            sizeLabel: att.sizeLabel || '',
+            pdf: Boolean(att.pdf),
+            truncated: Boolean(att.truncated),
+            note: att.note || '',
+          },
+        });
+      }
+
       if (action === 'chat' && method === 'POST') {
         const body = await readBody(req);
         const text = String(body.text || '').trim();
-        if (!text) return json(res, 400, { error: 'الرسالة فارغة' });
         if (text.length > 20000) return json(res, 400, { error: 'الطلب طويل جداً (الحد 20000 حرف)' });
-        const cur = live.get(sid);
-        if ((cur && cur.running) || (typeof isRunning === 'function' && isRunning(sid))) {
-          return json(res, 409, { error: 'هناك طلب قيد التنفيذ بالفعل في هذه الجلسة' });
-        }
         const session = store.getSession(sid);
         if (!session) return json(res, 404, { error: 'الجلسة غير موجودة' });
+        const umap = uploads.get(sid);
+        const rawIds = Array.isArray(body.attachmentIds) ? body.attachmentIds : [];
+        const ids = [];
+        for (const x of rawIds) {
+          if (typeof x === 'string' && x && !ids.includes(x)) ids.push(x);
+        }
+        if (ids.length > MAX_FILES) return json(res, 400, { error: `الحد الأقصى ${MAX_FILES} مرفقات` });
+        const atts = [];
+        for (const id of ids) {
+          const a = umap && umap.get(id);
+          if (!a) return json(res, 400, { error: 'بعض المرفقات غير متوفرة — أعد إرفاق الملف ثم أرسل' });
+          atts.push(a);
+        }
+        if (!text && !atts.length) return json(res, 400, { error: 'الرسالة فارغة' });
+        const built = buildUserMessage(text, atts);
+        const display = text;
+        const imgBytes = built.images.reduce((n, im) => n + Math.ceil(((im.dataUrl || '').length * 3) / 4), 0);
+        if (imgBytes > 30 * 1024 * 1024) return json(res, 400, { error: 'حجم الصور المرفقة كبير جداً' });
+        const message = { role: 'user', content: built.content, display, files: built.files };
+        if (built.images.length) message.attachments = built.images;
+        if (umap) for (const id of ids) umap.delete(id);
         const settings = store.getSettings();
+        const reqModel = typeof body.modelKey === 'string' ? body.modelKey.trim().slice(0, 200) : '';
+        const extra = {};
+        if (typeof body.autoRoute === 'boolean') extra.autoRoute = body.autoRoute;
+        if (typeof body.autoFailover === 'boolean') extra.autoFailover = body.autoFailover;
+        const modeRaw = String(body.mode || 'queue').toLowerCase();
+        const isSteer = modeRaw === 'steer' || modeRaw === 'interrupt' || modeRaw === 'now';
+        if (isSessionBusy(sid) || pendingCount(sid) > 0) {
+          const l = live.get(sid) || newLive();
+          if (!live.has(sid)) live.set(sid, l);
+          const p = pending.get(sid) || { steer: [], queue: [] };
+          pending.set(sid, p);
+          const item = {
+            id: `p-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+            mode: isSteer ? 'steer' : 'queue',
+            display,
+            files: built.files,
+            message,
+            modelKey: reqModel,
+            extra,
+            createdAt: Date.now(),
+          };
+          if (isSteer) p.steer.push(item);
+          else p.queue.push(item);
+          if (isSteer) {
+            try {
+              stopRun(sid);
+            } catch {
+              /* تجاهل */
+            }
+          }
+          return json(res, 202, { ok: true, queued: true, mode: isSteer ? 'steer' : 'queue', position: (isSteer ? p.steer.length : p.queue.length) });
+        }
         if (!Array.isArray(session.messages)) session.messages = [];
-        if (!session.title || session.title === 'جلسة جديدة') session.title = text.slice(0, 46).replace(/\s+/g, ' ');
+        if (!session.title || session.title === 'جلسة جديدة') {
+          const seed = text || (atts[0] && atts[0].name) || 'مرفقات';
+          session.title = seed.slice(0, 46).replace(/\s+/g, ' ');
+        }
         session.updatedAt = Date.now();
-        session.messages.push({ role: 'user', content: text, display: text, files: [] });
+        session.messages.push(message);
         store.saveSession(session);
         notifySessions();
         live.set(sid, newLive());
         const history = session.messages.slice();
-        const reqModel = typeof body.modelKey === 'string' ? body.modelKey.trim().slice(0, 200) : '';
         const modelKey = reqModel || session.model || settings.model || null;
         const workspace = session.workspace || settings.workspace || null;
-        const extra = {};
-        if (typeof body.autoRoute === 'boolean') extra.autoRoute = body.autoRoute;
-        if (typeof body.autoFailover === 'boolean') extra.autoFailover = body.autoFailover;
-        json(res, 202, { ok: true });
+        json(res, 202, { ok: true, started: true });
         runChatRemote(sid, history, modelKey, workspace, extra);
         return;
       }
 
       if (action === 'stop' && method === 'POST') {
+        const cleared = clearPending(sid);
         try {
           stopRun(sid);
         } catch {
           /* تجاهل */
         }
-        return json(res, 200, { ok: true });
+        return json(res, 200, { ok: true, cleared });
       }
 
       if (action === 'approval' && method === 'POST') {
@@ -1232,6 +1533,7 @@ p{color:#a2b7ae;line-height:1.8;font-size:15px;margin:10px 0}
     restartTunnel,
     broadcast,
     runDone,
+    notifySessionSaved,
     getOrCreateLive,
   };
 }
