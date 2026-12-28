@@ -166,6 +166,7 @@ public class MainActivity extends Activity {
         root.addView(loginView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+        applyEdgeToEdgeInsets();
 
         WebSettings ws = web.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -232,6 +233,27 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handlePairIntent(intent);
+    }
+
+    private void applyEdgeToEdgeInsets() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        getWindow().setDecorFitsSystemWindows(false);
+        root.setOnApplyWindowInsetsListener(
+                (v, insets) -> {
+                    android.graphics.Insets bars =
+                            insets.getInsets(android.view.WindowInsets.Type.systemBars());
+                    android.graphics.Insets ime =
+                            insets.getInsets(android.view.WindowInsets.Type.ime());
+                    int bottom = Math.max(bars.bottom, ime.bottom);
+                    if (v.getPaddingLeft() != bars.left
+                            || v.getPaddingTop() != bars.top
+                            || v.getPaddingRight() != bars.right
+                            || v.getPaddingBottom() != bottom) {
+                        v.setPadding(bars.left, bars.top, bars.right, bottom);
+                    }
+                    return android.view.WindowInsets.CONSUMED;
+                });
+        root.requestApplyInsets();
     }
 
     private void handlePairIntent(Intent intent) {

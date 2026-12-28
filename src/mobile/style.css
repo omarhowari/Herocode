@@ -22,6 +22,9 @@ html,
 body {
   margin: 0;
   height: 100%;
+  width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
   font-family: 'Segoe UI', Tahoma, 'Noto Sans Arabic', system-ui, sans-serif;
@@ -29,8 +32,18 @@ body {
   line-height: 1.6;
 }
 
+body {
+  position: fixed;
+  inset: 0;
+}
+
 #app {
-  height: 100%;
+  position: fixed;
+  top: var(--app-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--app-height, 100%);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   padding-top: env(safe-area-inset-top);
@@ -354,13 +367,17 @@ textarea:focus {
 .chat-view {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
 .msgs {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 14px 12px 6px;
   display: flex;
   flex-direction: column;
@@ -673,7 +690,10 @@ textarea:focus {
 
 .sheet-wrap {
   position: fixed;
-  inset: 0;
+  top: var(--app-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--app-height, 100%);
   z-index: 60;
   display: flex;
   align-items: flex-end;
@@ -695,7 +715,7 @@ textarea:focus {
   position: relative;
   width: 100%;
   max-width: 560px;
-  max-height: 82vh;
+  max-height: 82%;
   background: var(--panel);
   border: 1px solid var(--line);
   border-bottom: none;

@@ -16,6 +16,8 @@
     chatId: null,
     lastSig: '',
     sending: false,
+    userScrolled: false,
+    inputFocused: false,
     loginError: '',
     needsSetup: false,
     toastTimer: null,
@@ -27,6 +29,44 @@
     modelError: '',
     showPasswordForm: false,
   };
+
+  const rootEl = document.documentElement;
+  let viewportRaf = 0;
+  let sendPressedWithInput = false;
+
+  function nearChatBottom(el) {
+    return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }
+
+  function syncViewport() {
+    const vv = window.visualViewport;
+    const height = vv && vv.height ? vv.height : window.innerHeight;
+    const top = vv && vv.offsetTop ? vv.offsetTop : 0;
+    rootEl.style.setProperty('--app-height', Math.max(1, Math.round(height)) + 'px');
+    rootEl.style.setProperty('--app-top', Math.max(0, Math.round(top)) + 'px');
+  }
+
+  function pinChatBottom() {
+    if (state.view !== 'chat') return;
+    const el = document.getElementById('msgs');
+    if (el) el.scrollTop = el.scrollHeight;
+  }
+
+  function handleViewportChange() {
+    if (viewportRaf) cancelAnimationFrame(viewportRaf);
+    viewportRaf = requestAnimationFrame(() => {
+      viewportRaf = 0;
+      const el = document.getElementById('msgs');
+      const wasNearBottom = state.view !== 'chat' || !state.userScrolled || nearChatBottom(el);
+      if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+      syncViewport();
+      if (wasNearBottom) {
+        pinChatBottom();
+        requestAnimationFrame(pinChatBottom);
+        setTimeout(pinChatBottom, 120);
+      }
+    });
+  }
 
   function heroBridge() {
     try {
@@ -713,6 +753,8 @@
     state.live = null;
     state.lastSig = '';
     state.pollErrors = 0;
+    state.userScrolled = false;
+    state.inputFocused = false;
     if (push) history.pushState({ view: 'chat', id }, '');
     renderChatShell();
     ensureModels(false);
@@ -748,13 +790,34 @@
     const pickBtn = document.getElementById('btn-model-pick');
     if (pickBtn) pickBtn.addEventListener('click', openModelSheet);
     const input = document.getElementById('input');
+    input.addEventListener('focus', () => {
+      state.inputFocused = true;
+      requestAnimationFrame(pinChatBottom);
+    });
+    input.addEventListener('blur', () => {
+      state.inputFocused = false;
+    });
     input.addEventListener('input', () => {
       input.style.height = 'auto';
       input.style.height = Math.min(130, input.scrollHeight) + 'px';
       updateComposer(false);
+      if (!state.userScrolled) requestAnimationFrame(pinChatBottom);
     });
-    document.getElementById('btn-send').addEventListener('click', onSendOrStop);
-    document.getElementById('msgs').addEventListener('click', (e) => {
+    const sendBtn = document.getElementById('btn-send');
+    sendBtn.addEventListener('pointerdown', () => {
+      sendPressedWithInput = state.inputFocused || document.activeElement === input;
+    });
+    sendBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    sendBtn.addEventListener('click', onSendOrStop);
+    const msgs = document.getElementById('msgs');
+    msgs.addEventListener(
+      'scroll',
+      () => {
+        state.userScrolled = !nearChatBottom(msgs);
+      },
+      { passive: true }
+    );
+    msgs.addEventListener('click', (e) => {
       const b = e.target.closest('[data-approval]');
       if (!b || b.disabled) return;
       const fallback = b.dataset.yes === '1' ? 'once' : b.dataset.yes === '0' ? 'reject' : 'once';
@@ -904,11 +967,12 @@
     state.lastSig = sig;
     const msgsHtml = renderMessages(session);
     const liveHtml = renderLive(live);
-    const nearBottom = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 120 || state.userScrolled !== true;
+    const nearBottom = !state.userScrolled || nearChatBottom(msgsEl);
+    const prevScrollTop = msgsEl.scrollTop;
     msgsEl.innerHTML =
       msgsHtml + (liveHtml ? `<div class="live" style="padding:0">${liveHtml}</div>` : '') || '<div class="empty">اكتب مهمتك وسينفّذها Hero على كمبيوترك.</div>';
     liveEl.innerHTML = '';
-    if (nearBottom) msgsEl.scrollTop = msgsEl.scrollHeight;
+    msgsEl.scrollTop = nearBottom ? msgsEl.scrollHeight : prevScrollTop;
     updateComposer(running);
   }
 
@@ -921,7 +985,7 @@
       btn.textContent = '■';
       btn.title = 'إيقاف';
       btn.disabled = false;
-      input.disabled = true;
+      input.disabled = false;
     } else {
       btn.classList.remove('stop');
       btn.textContent = '➤';
@@ -932,22 +996,37 @@
   }
 
   async function onSendOrStop() {
+    const input = document.getElementById('input');
+    const wasFocused = sendPressedWithInput || state.inputFocused || document.activeElement === input;
+    sendPressedWithInput = false;
+    const restoreInput = () => {
+      if (!wasFocused || !input) return;
+      requestAnimationFrame(() => {
+        try {
+          input.focus({ preventScroll: true });
+        } catch (e) {
+          input.focus();
+        }
+        handleViewportChange();
+      });
+    };
     const live = state.live;
     if (live && live.running) {
       try {
         await api('/api/sessions/' + encodeURIComponent(state.chatId) + '/stop', { method: 'POST', body: {} });
         toast('جارٍ إيقاف الطلب…');
+        restoreInput();
         setTimeout(() => tick(false), 600);
       } catch (err) {
         toast(String((err && err.message) || err));
       }
       return;
     }
-    const input = document.getElementById('input');
     const text = (input && input.value.trim()) || '';
     if (!text || state.sending) return;
     if (!state.chatId) return;
     state.sending = true;
+    state.userScrolled = false;
     updateComposer(false);
     try {
       const body = state.modelKey ? { text, modelKey: state.modelKey, autoRoute: false } : { text, autoRoute: true };
@@ -963,6 +1042,7 @@
       }
       updateChat(true);
       tick(false);
+      restoreInput();
       if (state.polling) {
         clearTimeout(state.pollTimer);
         state.pollTimer = setTimeout(async function loop() {
@@ -1012,6 +1092,26 @@
   window.addEventListener('popstate', () => {
     if (state.view === 'chat') goList(false);
   });
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', handleViewportChange);
+    window.visualViewport.addEventListener('scroll', handleViewportChange);
+  }
+  window.addEventListener('resize', handleViewportChange);
+  window.addEventListener('orientationchange', handleViewportChange);
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+    },
+    { passive: true }
+  );
+  document.addEventListener('focusin', () => {
+    if (state.view !== 'chat') return;
+    setTimeout(handleViewportChange, 60);
+    setTimeout(handleViewportChange, 280);
+  });
+  syncViewport();
 
   (async function init() {
     history.replaceState({ view: 'list' }, '');
